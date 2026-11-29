@@ -7,6 +7,7 @@ resume a readiness-gated recovery with the original unknown gap intact.
 """
 import hashlib,json,re,sqlite3,time,uuid
 from datetime import datetime,timezone
+from functools import lru_cache
 
 # Only consecutive acknowledged freshness rejections consume this allowance.
 # Lifetime rejections remain in the immutable ledger and status diagnostics.
@@ -34,11 +35,11 @@ class RequestTimeout(ValueError):
         self.evidence={'stage':'awaiting_response'}
         super().__init__('camera_connection_reset' if reset else 'camera_timeout')
 
-def request_record(db,ident):
+def request_record(db,ident,*,binding=None):
     row=db.execute('SELECT binding_sha256,context_sha256 FROM capture_request_timeouts WHERE attempt_id=?',(ident,)).fetchone()
     if not row:raise ValueError('request_timeout_evidence_missing')
-    binding=continuation_binding(db,ident)
-    if row[0]!=digest(binding):raise ValueError('request_timeout_binding_changed')
+    if binding is None:binding=continuation_binding(db,ident)
+    if row[0]!=binding_digest(binding):raise ValueError('request_timeout_binding_changed')
     evidence={'stage':'awaiting_response'}
     if binding['attempt'][6]=='camera_connection_reset':
         evidence['transport_error']='connection_reset'
@@ -102,25 +103,26 @@ def validate_transfer_evidence(value):
         if stamp.tzinfo is None or stamp.year<2020:raise ValueError()
     except (TypeError,ValueError):raise ValueError('transfer_evidence_invalid') from None
 
-def transfer_record(db,ident):
+def transfer_record(db,ident,*,saved=None):
     response=http_response(db,ident)
     if response:
         status,binding,context=response
-        saved=continuation_binding(db,ident)
-        if status not in TRANSIENT_HTTP or saved['attempt'][6]!=f'camera_http_{status}' or digest(saved)!=binding:
+        if saved is None:saved=continuation_binding(db,ident)
+        if status not in TRANSIENT_HTTP or saved['attempt'][6]!=f'camera_http_{status}' or binding_digest(saved)!=binding:
             raise ValueError('http_response_binding_changed')
         return {'stage':'http_response','status':status},context
     row=db.execute('SELECT evidence_json,binding_sha256,context_sha256 FROM capture_transfer_timeouts WHERE attempt_id=?',(ident,)).fetchone()
     if not row:
         interrupted=db.execute('SELECT binding_sha256,context_sha256 FROM capture_interruptions WHERE attempt_id=?',(ident,)).fetchone()
         if interrupted:
-            if interrupted[0]!=digest(continuation_binding(db,ident)):raise ValueError('interrupted_capture_binding_changed')
+            if saved is None:saved=continuation_binding(db,ident)
+            if interrupted[0]!=binding_digest(saved):raise ValueError('interrupted_capture_binding_changed')
             return {'stage':'interrupted_capture'},interrupted[1]
-        return request_record(db,ident)
+        return request_record(db,ident,binding=saved)
     try:evidence=json.loads(row[0]);validate_transfer_evidence(evidence)
     except (TypeError,ValueError):raise ValueError('transfer_evidence_invalid') from None
-    binding=continuation_binding(db,ident)
-    if row[1]!=digest(binding):raise ValueError('transfer_binding_changed')
+    binding=continuation_binding(db,ident) if saved is None else saved
+    if row[1]!=binding_digest(binding):raise ValueError('transfer_binding_changed')
     if binding['attempt'][6]=='camera_connection_reset':
         evidence['transport_error']='connection_reset'
     return evidence,row[2]
@@ -186,6 +188,62 @@ def initialize(db):
         db.execute("CREATE TRIGGER IF NOT EXISTS capture_continuations_no_"+action.lower()+" BEFORE "+action+" ON capture_continuations BEGIN SELECT RAISE(ABORT,'capture_continuation_immutable'); END")
         db.execute("CREATE TRIGGER IF NOT EXISTS storage_continuations_no_"+action.lower()+" BEFORE "+action+" ON storage_continuations BEGIN SELECT RAISE(ABORT,'capture_continuation_immutable'); END")
         db.execute("CREATE TRIGGER IF NOT EXISTS capture_transfer_timeouts_no_"+action.lower()+" BEFORE "+action+" ON capture_transfer_timeouts BEGIN SELECT RAISE(ABORT,'capture_transfer_timeout_immutable'); END")
+    db.execute('CREATE TABLE IF NOT EXISTS capture_admission_clock('
+               'id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL, stamp BLOB NOT NULL)')
+    db.execute('INSERT OR IGNORE INTO capture_admission_clock VALUES(1,0,randomblob(16))')
+    for sql in ADMISSION_TRIGGERS.values():
+        db.execute(sql.replace('CREATE TRIGGER ', 'CREATE TRIGGER IF NOT EXISTS ', 1))
+
+
+# Every table read by the approval and unmatched-intent checks participates,
+# including changes made by a different SQLite connection or an older writer.
+ADMISSION_TABLES = ('continuous_capture_attempts', 'continuous_capture_outcomes',
+                    'capture_continuations', 'storage_continuations', 'capture_failure_boundaries',
+                    'failures', 'capture_http_responses', 'capture_request_timeouts',
+                    'capture_transfer_timeouts', 'capture_interruptions')
+ADMISSION_TRIGGERS = {}
+for _table in ADMISSION_TABLES:
+    for _action in ('INSERT', 'UPDATE', 'DELETE'):
+        _name = f'admission_clock_{_table}_{_action.lower()}'
+        ADMISSION_TRIGGERS[_name] = (f'CREATE TRIGGER {_name} AFTER {_action} ON {_table} BEGIN '
+                                     'UPDATE capture_admission_clock SET revision=revision+1, '
+                                     'stamp=randomblob(16) WHERE id=1; END')
+
+
+class AdmissionHistory:
+    """A process-local proof of validated history. SQLite owns its invalidation."""
+    def __init__(self):
+        self.schema = None
+        self.enabled = False
+        self.checked = self.inflight = None
+        self.accepted = frozenset()
+
+    def clock(self, db):
+        schema = db.execute('PRAGMA main.schema_version').fetchone()[0]
+        if schema != self.schema:
+            self.checked = self.inflight = None
+            installed = dict(db.execute("SELECT name,sql FROM main.sqlite_schema "
+                                        "WHERE type='trigger' AND name GLOB 'admission_clock_*'"))
+            self.enabled = installed == ADMISSION_TRIGGERS
+            self.schema = schema
+        if self.enabled and db.execute('PRAGMA temp.schema_version').fetchone()[0] == 0:
+            return db.execute('SELECT revision,stamp FROM main.capture_admission_clock WHERE id=1').fetchone()
+        return None
+
+    def inserted(self, db, ident):
+        previous = self.checked
+        current = self.clock(db)
+        self.inflight = None
+        if previous and previous == self.checked and current and current[0] == previous[0]+1:
+            self.inflight = (ident,current)
+        self.checked = None
+
+    def completed(self, db, prior):
+        current = self.clock(db)
+        # Only carry a proof past our own bound intent and committed outcome.
+        # Extra trigger writes, exceptions and transaction rollbacks force a recheck.
+        self.checked = current if prior and current and current[0] == prior[0]+1 else None
+        self.inflight = None
 
 def boundary(db,event):
     rows=db.execute('SELECT b.failure_id,b.error,b.outcome,f.error FROM capture_failure_boundaries b LEFT JOIN failures f ON f.rowid=b.failure_id WHERE b.after_event_id=? ORDER BY b.failure_id',(event-1,)).fetchall()
@@ -259,15 +317,27 @@ def rejection_streak(db,first,accepted=None):
             return count,'capture_recovery_ledger_invalid'
     return count,None
 
-def admission_reason(db,first):
-    accepted=accepted_continuations(db)
-    if unresolved(db,accepted=accepted):
+def admission_reason(db,first,phases=None,history=None):
+    started=time.monotonic()
+    current=history.clock(db) if history is not None else None
+    reused=current is not None and current==history.checked
+    accepted=history.accepted if reused else accepted_continuations(db)
+    if phases is not None:
+        phases['approval_validation_s']=round(time.monotonic()-started,4)
+        phases['validated_history_reused']=reused
+    if not reused and unresolved(db,accepted=accepted,phases=phases):
         return 'unknown_capture_outcome'
+    if current is not None and not reused:
+        history.checked=current
+        history.accepted=frozenset(accepted)
+    started=time.monotonic()
     consecutive,invalid=rejection_streak(db,first,accepted)
+    if phases is not None:
+        phases['rejection_streak_s']=round(time.monotonic()-started,4)
     return invalid or ('freshness_recovery_exhausted' if consecutive>=MAX_REJECTIONS else None)
 
-def readiness(db,first):
-    reason=admission_reason(db,first)
+def readiness(db,first,history=None):
+    reason=admission_reason(db,first,history=history)
     count=db.execute("SELECT COUNT(*) FROM continuous_capture_attempts a JOIN continuous_capture_outcomes o USING(attempt_id) WHERE a.first_event=? AND o.outcome='rejected'",(first,)).fetchone()[0]
     return reason,count
 
@@ -278,12 +348,13 @@ def begin(store,first,phases=None):
         with store.connect() as db:
             db.execute('BEGIN IMMEDIATE')
             writer=time.monotonic()
-            reason=admission_reason(db,first)
+            reason=admission_reason(db,first,phases,store.admission)
             if reason:raise ValueError(reason)
             checked=time.monotonic()
             after=db.execute('SELECT COALESCE(MAX(event_id),0) FROM capture_events').fetchone()[0]
             ident=uuid.uuid4().hex
             db.execute('INSERT INTO continuous_capture_attempts VALUES(?,?,?,?)',(ident,first,after,datetime.now(timezone.utc).isoformat()))
+            store.admission.inserted(db,ident)
             store.active_capture_attempt=ident
     if phases is not None:
         phases.update(store_lock_wait_s=round(locked-started,3),sqlite_writer_wait_s=round(writer-locked,3),
@@ -293,7 +364,11 @@ def begin(store,first,phases=None):
 def finish(store,ident,outcome,event=None,error=None):
     with store.lock,store.connect() as db:
         db.execute('BEGIN IMMEDIATE')
+        history=store.admission
+        before=history.clock(db)
+        expected=before is not None and history.inflight==(ident,before)
         finish_transaction(db,ident,outcome,event,error)
+        history.completed(db,before if expected and outcome=='committed' else None)
 
 def finish_transaction(db,ident,outcome,event=None,error=None):
     if outcome not in ('committed','rejected','unknown'):raise ValueError('capture_outcome_invalid')
@@ -312,6 +387,28 @@ def canonical(value):
 
 
 def digest(value):return hashlib.sha256(canonical(value).encode()).hexdigest()
+
+
+@lru_cache(maxsize=1024)
+def _binding_digest(attempt, boundary):
+    return digest({'attempt':attempt, 'failure_boundary':boundary})
+
+
+def binding_digest(binding):
+    return _binding_digest(binding['attempt'], binding['failure_boundary'])
+
+
+@lru_cache(maxsize=1024)
+def _review_context(ident,binding,review,ready,approval,at):
+    # A full validation reads the current bindings and transfer evidence.
+    # Memoize only the parts derived from these exact document values.
+    from camera_status import validate
+    saved=json.loads(review)
+    if (validate(json.loads(ready))['state']!='ready' or saved['attempt_id']!=ident
+            or saved['binding_sha256']!=binding or not approval or datetime.fromisoformat(at).tzinfo is None):
+        raise ValueError('capture_continuation_invalid')
+    if approval in (TRANSFER_POLICY,REQUEST_POLICY,INTERRUPTION_POLICY,RESET_POLICY,HTTP_POLICY):
+        return saved['context_sha256']
 
 
 def continuation_binding(db,ident):
@@ -338,32 +435,37 @@ def accepted_continuations(db):
     for ident,binding,review,ready,approval,at in db.execute('SELECT * FROM capture_continuations UNION ALL SELECT * FROM storage_continuations'):
         try:
             if ident in result:raise ValueError()
-            saved=json.loads(review);camera=json.loads(ready)
-            from camera_status import validate
-            if validate(camera)['state']!='ready':raise ValueError()
-            if (saved['attempt_id']!=ident or saved['binding_sha256']!=binding
-                    or binding!=digest(continuation_binding(db,ident))
-                    or not approval or datetime.fromisoformat(at).tzinfo is None):raise ValueError()
+            context=_review_context(ident,binding,review,ready,approval,at)
+            saved=continuation_binding(db,ident)
+            if binding!=binding_digest(saved):raise ValueError()
             if approval in (TRANSFER_POLICY,REQUEST_POLICY,INTERRUPTION_POLICY,RESET_POLICY,HTTP_POLICY):
-                evidence,context_hash=transfer_record(db,ident)
+                evidence,context_hash=transfer_record(db,ident,saved=saved)
                 if approval!=transfer_policy_for(evidence):raise ValueError()
-                if saved['context_sha256']!=context_hash:raise ValueError()
+                if context!=context_hash:raise ValueError()
         except (KeyError,TypeError,ValueError):raise ValueError('capture_continuation_invalid') from None
         result.add(ident)
     return result
 
 
-def unresolved(db,active_attempt=None,*,accepted=None):
+def unresolved(db,active_attempt=None,*,accepted=None,phases=None):
     accepted=accepted_continuations(db) if accepted is None else accepted
     # Merge both ordered primary-key indexes. An unmatched intent can be anywhere
     # in history, including before a later success or in another recovery context.
+    started=time.monotonic()
     pending=db.execute('SELECT attempt_id FROM continuous_capture_attempts EXCEPT '
                        'SELECT attempt_id FROM continuous_capture_outcomes WHERE attempt_id IS NOT NULL ORDER BY 1')
-    if any(ident!=active_attempt for ident, in pending):
+    blocked=any(ident!=active_attempt for ident, in pending)
+    if phases is not None:
+        phases['pending_intents_s']=round(time.monotonic()-started,4)
+    if blocked:
         return True
+    started=time.monotonic()
     unknown=db.execute("SELECT o.attempt_id FROM continuous_capture_outcomes o JOIN continuous_capture_attempts a "
                        "USING(attempt_id) WHERE o.outcome='unknown'")
-    return any(ident not in accepted for ident, in unknown)
+    blocked=any(ident not in accepted for ident, in unknown)
+    if phases is not None:
+        phases['unknown_outcomes_s']=round(time.monotonic()-started,4)
+    return blocked
 
 
 def continuation_record(db,ident):

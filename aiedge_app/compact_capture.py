@@ -270,6 +270,7 @@ def fine_read(reader,canvas,index,source,packet_sha):
 class CompactCapture:
     def __init__(self,store,camera,recognition):
         self.store,self.camera,self.recognition=store,camera,recognition
+        self.backup_activity = None
         self.force_anchor=True
         self.download_issue=None
         self.confirmed_ack_head=None
@@ -319,6 +320,10 @@ class CompactCapture:
         transport={}
         if phases is not None:
             phases['concurrent_original_worker']=drain is not None
+        activity = self.backup_activity
+        if activity is not None:
+            from hot_backup import CAMERA_ONLY, CAMERA_AND_ORIGINAL, CAPTURE_STORAGE
+            activity[0] = CAMERA_ONLY if drain is None else CAMERA_AND_ORIGINAL
         try:
             headers,data=request(self.camera,'/api/v1/compact',body=b'{}',
                 headers={'Content-Type':'application/json','X-AIEdge-Anchor':str(int(self.force_anchor))},
@@ -342,6 +347,8 @@ class CompactCapture:
         except (TimeoutError,ConnectionError,http.client.IncompleteRead) as e:
             raise RequestTimeout(reset=isinstance(e,ConnectionError)) from e
         finally:
+            if activity is not None:
+                activity[0] = CAPTURE_STORAGE
             packet_end=time.monotonic()
             self.previous_exchange_seconds=packet_end-posted
             cancel.set()

@@ -499,6 +499,9 @@ def run_service(stop_signals):
         camera=Camera(options['camera_url'],options.get('camera_token',''),options.get('camera_username',''),options.get('camera_password',''),performance=store.performance)
     if enabled:
         collector=Collector(store,camera,interval,recovery_floor=getattr(recognition,'observation_first_event',1))
+        if args.supervised_data:
+            from hot_backup import WORK
+            collector.backup_work=Path(args.data).parent/WORK
     if enabled and hasattr(recognition,'observation_context'):
         from compact_capture import CompactCapture
         collector.compact=CompactCapture(store,camera,recognition)

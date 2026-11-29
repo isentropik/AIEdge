@@ -26,7 +26,9 @@ class RecoveryTests(unittest.TestCase):
     def test_unmatched_intent_still_blocks_when_outcome_count_matches(self):
         phases={}
         pending,_=recovery.begin(self.store,1,phases)
-        self.assertEqual(set(phases),{'store_lock_wait_s','sqlite_writer_wait_s','ledger_checks_s','intent_write_commit_s'})
+        self.assertEqual(set(phases),{'store_lock_wait_s','sqlite_writer_wait_s','ledger_checks_s','intent_write_commit_s',
+                                     'approval_validation_s','validated_history_reused','pending_intents_s',
+                                     'unknown_outcomes_s','rejection_streak_s'})
         with self.store.connect() as db:
             db.execute("INSERT INTO continuous_capture_outcomes VALUES('orphan','unknown',NULL,'timeout','then')")
             self.assertTrue(recovery.unresolved(db))
@@ -34,6 +36,56 @@ class RecoveryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'unknown_capture_outcome'):
             recovery.begin(self.store,2)
         self.assertEqual(len(self.rows('continuous_capture_attempts')),1)
+
+    def test_checked_history_survives_own_commits_and_detects_an_old_missing_outcome(self):
+        worker=Collector(self.store,FakeCamera([True,True]),10)
+        worker.once()
+        self.assertTrue(worker.cycle_phases['validated_history_reused'])
+        worker.once()
+        self.assertTrue(worker.cycle_phases['validated_history_reused'])
+        with self.store.connect() as db:
+            db.execute('DELETE FROM continuous_capture_outcomes WHERE rowid=(SELECT min(rowid) FROM continuous_capture_outcomes)')
+        with self.assertRaisesRegex(ValueError,'unknown_capture_outcome'):
+            recovery.begin(self.store,1)
+
+    def test_intervening_write_in_flight_prevents_proof_promotion(self):
+        worker=Collector(self.store,FakeCamera([True]),10)
+        worker.once()
+        ident,after=recovery.begin(self.store,1)
+        with self.store.connect() as db:
+            db.execute("INSERT INTO continuous_capture_attempts VALUES('other',1,?,'then')",(after,))
+            db.execute("INSERT INTO capture_events(camera,frame_id) VALUES('synthetic','external')")
+        recovery.finish(self.store,ident,'committed',after+1)
+        with self.assertRaisesRegex(ValueError,'unknown_capture_outcome'):
+            recovery.begin(self.store,1)
+
+    def test_schema_change_and_missing_trigger_force_complete_recheck(self):
+        worker=Collector(self.store,FakeCamera([True,True]),10)
+        worker.once()
+        with self.store.connect() as db:
+            db.execute('DROP TRIGGER admission_clock_continuous_capture_outcomes_delete')
+        worker.once()
+        self.assertFalse(worker.cycle_phases['validated_history_reused'])
+        with self.store.connect() as db:
+            db.execute('DELETE FROM continuous_capture_outcomes')
+        with self.assertRaisesRegex(ValueError,'unknown_capture_outcome'):
+            recovery.begin(self.store,1)
+
+    def test_rolled_back_outcome_cannot_authorize_another_capture(self):
+        worker=Collector(self.store,FakeCamera([True]),10)
+        worker.once()
+        ident,after=recovery.begin(self.store,1)
+        with self.store.connect() as db:
+            db.execute("INSERT INTO capture_events(camera,frame_id) VALUES('synthetic','external')")
+        completed=self.store.admission.completed
+        def fail_after_completion(db,prior):
+            completed(db,prior)
+            raise RuntimeError('rolled back')
+        with patch.object(self.store.admission,'completed',side_effect=fail_after_completion):
+            with self.assertRaisesRegex(RuntimeError,'rolled back'):
+                recovery.finish(self.store,ident,'committed',after+1)
+        with self.assertRaisesRegex(ValueError,'unknown_capture_outcome'):
+            recovery.begin(self.store,1)
     def test_exact_http_rejection_is_typed_and_never_retried_inside_request(self):
         c=Camera('http://127.0.0.1:1')
         err=urllib.error.HTTPError(c.origin,503,'rejected',{},io.BytesIO(b'Frame is stale or clock changed during capture'))
