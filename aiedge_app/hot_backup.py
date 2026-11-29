@@ -21,67 +21,44 @@ GEN = '.restored-generation'
 RESERVE = 512 * 1024**2 + 4 * 1024**2
 IMMUTABLE = {'images', 'original-recovery', 'references', 'recovery'}
 CHUNK = 1024**2
-BYTES_PER_SECOND = 64 * 1024**2
-ORIGINAL_BYTES_PER_SECOND = 16 * 1024**2
 DIRTY_LIMIT = 16 * 1024**2
-# The collector publishes one of these phases through the shared byte.
-CAPTURE_STORAGE, CAMERA_ONLY, CAMERA_AND_ORIGINAL = 1, 2, 3
+# The capture loop owns byte 0. The original downloader owns byte 1.
+CAPTURE_STORAGE, CAMERA_ONLY = 1, 2
 
 
 @contextmanager
 def activity_map(work):
-    # The collector is the sole writer. The hook reads one shared byte without
+    # The collector is the sole writer. The hook reads shared memory without
     # acquiring a lock or adding any disk operations to the capture cycle.
     path = work / 'capture-active'
     with path.open('a+b') as handle:
-        if handle.tell() == 0:
-            handle.write(b'\0')
+        length = handle.tell()
+        if length < 2:
+            handle.write(bytes(2 - length))
             handle.flush()
-        with mmap.mmap(handle.fileno(), 1) as flag:
+        with mmap.mmap(handle.fileno(), 2) as flag:
             yield flag
 
 
 class SnapshotIO:
     def __init__(self, flag):
         self.flag = flag
-        self.bytes = 0
-        self.last = time.monotonic()
         self.wait_seconds = 0.0
-        self.pace_seconds = 0.0
 
     def idle(self):
-        if self.flag[0] == CAPTURE_STORAGE:
+        if self.flag[0] == CAPTURE_STORAGE or self.flag[1]:
             start = time.monotonic()
-            while self.flag[0] == CAPTURE_STORAGE:
+            while self.flag[0] == CAPTURE_STORAGE or self.flag[1]:
                 if time.monotonic()-start > 120:
                     raise TimeoutError('capture did not release the backup window')
                 time.sleep(.025)
             self.wait_seconds += time.monotonic()-start
 
-    def account(self, size):
-        self.bytes += size
-        if self.bytes >= 1024**2:
-            rate = ORIGINAL_BYTES_PER_SECOND if self.flag[0] == CAMERA_AND_ORIGINAL else BYTES_PER_SECOND
-            period = self.bytes / rate
-            now = time.monotonic()
-            # Count time already spent waiting for the destination to flush.
-            # Cap earned bandwidth at one dirty batch. An overlapping original
-            # download retains the smaller one-chunk allowance.
-            credit = period if rate == ORIGINAL_BYTES_PER_SECOND else DIRTY_LIMIT/rate
-            self.last = max(now - credit, self.last) + period
-            delay = self.last - now
-            if delay > 0:
-                before = time.monotonic()
-                time.sleep(delay)
-                self.pace_seconds += time.monotonic() - before
-            self.bytes = 0
-        self.idle()
-
     def copy(self, source, target):
         self.idle()
         with source.open('rb') as src, target.open('wb') as dst:
             while chunk := src.read(CHUNK):
-                self.account(len(chunk))
+                self.idle()
                 dst.write(chunk)
 
     def digest(self, path):
@@ -257,11 +234,12 @@ def snapshot(source, dest, io, on_cut=None):
                         copied_bytes = (prior-remaining)*page_size
                         previous_remaining = remaining
                         dirty += copied_bytes
-                        io.account(copied_bytes)
+                        io.idle()
                         if dirty >= DIRTY_LIMIT:
                             free_for(dest, 0)
                             os.fsync(staged.fileno())
                             dirty = 0
+                io.idle()
                 db.backup(out, pages=pages, progress=copied)
                 out.execute('PRAGMA journal_mode=DELETE')
     # A shared inode becomes a tar hard link. Supervisor reads encrypted members
@@ -374,7 +352,7 @@ def prepare(root, on_cut=None):
             os.replace(temp, root/SEALED)
             sync_directory(root)
             print(json.dumps(dict(event='hot_backup_prepared',capture_yield_seconds=round(io.wait_seconds,3),
-                                  write_pacing_seconds=round(io.pace_seconds,3),snapshot_seconds=round(copied-began,3),
+                                  write_pacing_seconds=0.0,snapshot_seconds=round(copied-began,3),
                                   verify_and_seal_seconds=round(time.monotonic()-copied,3))), flush=True)
             return generation
         finally:
@@ -401,7 +379,7 @@ def startup(root):
     root.mkdir(exist_ok=True, parents=True)
     with serialized(root) as work:
         with activity_map(work) as flag:
-            flag[0] = 0  # A previous process may have stopped inside a capture.
+            flag[:] = bytes(2)  # Clear priorities left by an interrupted process.
         state, sealed = root/STATE, root/SEALED
         if sealed.exists():
             manifest = json.loads((sealed/'manifest.json').read_bytes())

@@ -795,5 +795,9 @@ class Collector:
             compact=getattr(self,'compact',None)
             if compact and compact.available(self.camera_state) and not self.transfer_attempt:
                 next_exposure=planned_light_start+LIGHT_SETTLE_SECONDS
-                compact.idle(self.stop,min(due,next_exposure-LIGHT_SETTLE_SECONDS))
+                compact.backup_activity = active
+                try:
+                    compact.idle(self.stop,min(due,next_exposure-LIGHT_SETTLE_SECONDS))
+                finally:
+                    compact.backup_activity = None
             self.stop.wait(max(0,due-time.monotonic()))

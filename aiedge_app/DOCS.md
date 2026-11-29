@@ -345,8 +345,8 @@ Model estimates are not verified labels or evidence of reading accuracy.
 Include AIEdge when selecting apps for a Home Assistant backup. While capture runs,
 the pre-backup hook pins SQLite read transactions and copies the files belonging to
 that point in time. It verifies the databases, image references and file hashes
-before Supervisor packages the add-on. The copier yields to capture storage,
-runs during camera transfers, and reduces write bandwidth when an original photo is also downloading.
+before Supervisor packages the add-on. The copier uses available disk bandwidth between captures and during camera transfers.
+It checks for foreground work every MiB and yields while the collector or original downloader uses storage.
 It flushes the database copy in 16 MiB increments. The verifier reads the
 private snapshot and yields while the collector recognizes and stores a photo.
 The database cut waits for a completed capture. A larger photo ledger or

@@ -322,8 +322,8 @@ class CompactCapture:
             phases['concurrent_original_worker']=drain is not None
         activity = self.backup_activity
         if activity is not None:
-            from hot_backup import CAMERA_ONLY, CAMERA_AND_ORIGINAL, CAPTURE_STORAGE
-            activity[0] = CAMERA_ONLY if drain is None else CAMERA_AND_ORIGINAL
+            from hot_backup import CAMERA_ONLY, CAPTURE_STORAGE
+            activity[0] = CAMERA_ONLY
         try:
             headers,data=request(self.camera,'/api/v1/compact',body=b'{}',
                 headers={'Content-Type':'application/json','X-AIEdge-Anchor':str(int(self.force_anchor))},
@@ -420,6 +420,10 @@ class CompactCapture:
         path='/api/v1/original/ack' if operation=='ack' else '/api/v1/original'
         timing={}
         start=time.monotonic()
+        activity = self.backup_activity
+        if activity is not None:
+            previous = activity[1]
+            activity[1] = 0
         try:
             return request(self.camera,path,deadline=deadline,headers=headers,body=body,
                            limit=2 if body is not None else CHUNK,timing=timing)
@@ -444,6 +448,9 @@ class CompactCapture:
                 if field in timing:error.original_request[field]=timing[field]
             if isinstance(error,urllib.error.HTTPError):error.original_request['http_status']=error.code
             raise
+        finally:
+            if activity is not None:
+                activity[1] = previous
 
     def _download_failed(self,error,worker):
         cause=error.reason if isinstance(error,urllib.error.URLError) and isinstance(error.reason,Exception) else error
@@ -461,7 +468,14 @@ class CompactCapture:
             pass  # A closed journal must not affect capture or retry.
 
     def _advance_original(self,deadline):
-        progressed=self.download(deadline)
+        activity = self.backup_activity
+        if activity is not None:
+            activity[1] = 1
+        try:
+            progressed=self.download(deadline)
+        finally:
+            if activity is not None:
+                activity[1] = 0
         self.original_pending=progressed
         if not progressed:
             self.queue_recheck_at=time.monotonic()+EMPTY_QUEUE_RECHECK_SECONDS
