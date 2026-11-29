@@ -293,8 +293,10 @@ def hundreds(profile, ref, img, doc, positions, indices):
         ):
             return None
         fit = read_face(diff, item, errors[j])
-        if fit is None and j == len(dials)-3:
-            fit = covered_upper_tip(aligned, diff, item, errors[j])
+        if j == len(dials)-3:
+            upper_shaft = fit
+            if fit is None:
+                fit = covered_upper_tip(aligned, diff, item, errors[j])
         if j == len(dials)-2:
             indexed_fit = indexed_tip(aligned, diff, item, errors[j])
             if indexed_fit is None:
@@ -325,10 +327,26 @@ def hundreds(profile, ref, img, doc, positions, indices):
     corroborated = all(abs(displacement(f["photo"], f["model"])) <=
                        dials[j]["position_error"] + f["half_spread"]
                        for j, f in zip((-3, -2), details))
-    if not wrapped and not (indexed and confirmed[-1] and correction <= 1
-                            and (covered or corroborated or correction >= dials[-3]["position_error"])):
-        return None
-    result = feasible_ranges(scales, fitted, errors)
+    accepted = wrapped or (indexed and confirmed[-1] and correction <= 1
+                           and (covered or corroborated or correction >= dials[-3]["position_error"]))
+    result = feasible_ranges(scales, fitted, errors) if accepted else {"state": "inconsistent"}
+    if result["state"] == "inconsistent" and indexed and upper_shaft is not None and all(confirmed):
+        # A shaft angle is relative to the calibration ellipse. If it conflicts
+        # at this gear ratio, measure the upper tip against its own printed
+        # graduations, as we already did for the lower pointer.
+        j = len(dials) - 3
+        item = profile["dials"][dials[j]["index"]]
+        tolerance = dials[j]["position_error"]
+        shaft_fit = details[0]
+        tip = bracketed_tip(aligned, diff, item, positions[j], tolerance, outer_tip=True)
+        if (tip is not None
+                and abs(displacement(tip[0], positions[j])) <= tolerance + tip[1]
+                and abs(displacement(tip[0], fitted[j])) <= errors[j] + tip[1]):
+            fitted[j], spread = tip
+            errors[j] = tolerance + spread
+            details[0] = dict(shaft_fit, shaft=shaft_fit["photo"], shaft_half_spread=shaft_fit["half_spread"],
+                              photo=fitted[j], half_spread=spread, method="tip_between_printed_indices")
+            result = feasible_ranges(scales, fitted, errors)
     if result["state"] != "bounded" or result.get("wraps_register"):
         return None
     values = {int(edge // 100) * 100 for band in result["intervals"] for edge in band}
