@@ -1,3 +1,7 @@
+## 0.2.0-dev161
+
+- Let the hot backup copy at disk speed between capture writes. Give scheduled photos and queued originals priority whenever they use storage.
+
 ## 0.2.0-dev160
 
 - Give scheduled capture priority during hot snapshot preparation. Pace staged database and photo I/O and avoid a second full read of the snapshot when building its checksum manifest.

@@ -189,26 +189,65 @@ class HotBackupTests(unittest.TestCase):
         from compact_capture import CompactCapture
 
         worker = CompactCapture(self.store, SimpleNamespace(origin='replay',require_capture=lambda: None), None)
-        active = bytearray([1])
+        active = bytearray([1, 0])
         worker.backup_activity = active
         for pending in (False, True):
             worker.original_pending = pending
             def fail_request(*args, **kwargs):
-                self.assertEqual(active[0], hot.CAMERA_AND_ORIGINAL if pending else hot.CAMERA_ONLY)
+                self.assertEqual(active[0], hot.CAMERA_ONLY)
                 raise ValueError('test interrupted transfer')
             with patch('compact_capture.request', side_effect=fail_request), patch.object(worker, '_while_settling'):
                 with self.assertRaisesRegex(ValueError, 'interrupted transfer'):
                     worker.collect(time.monotonic())
             self.assertEqual(active[0], 1)
 
-    def test_write_rate_with_competing_original(self):
+    def test_snapshot_only_sleeps_when_storage_is_claimed(self):
         from unittest.mock import patch
-        active = bytearray([hot.CAMERA_AND_ORIGINAL])
+        active = bytearray(2)
         io = hot.SnapshotIO(active)
-        with patch('hot_backup.time.monotonic',return_value=0), patch('hot_backup.time.sleep') as sleep:
-            io.last = 0
-            io.account(1024**2)
-            sleep.assert_called_once_with(1024**2 / hot.ORIGINAL_BYTES_PER_SECOND)
+        for state in (0, hot.CAMERA_ONLY):
+            active[0] = state
+            with patch('hot_backup.time.sleep') as sleep:
+                io.idle()
+                sleep.assert_not_called()
+        for state in ((hot.CAPTURE_STORAGE, 0), (hot.CAMERA_ONLY, 1), (0, 1)):
+            active[:] = bytes(state)
+            def release(_):
+                active[:] = bytes(2)
+            with patch('hot_backup.time.sleep', side_effect=release) as sleep:
+                io.idle()
+                sleep.assert_called_once_with(.025)
+
+    def test_existing_one_byte_file_retains_capture_priority(self):
+        path = self.root / hot.WORK / 'capture-active'
+        path.write_bytes(bytes([hot.CAPTURE_STORAGE]))
+        with hot.activity_map(path.parent) as flag:
+            self.assertEqual(flag[:], bytes([hot.CAPTURE_STORAGE, 0]))
+            flag[1] = 1
+        hot.startup(self.root)
+        self.assertEqual(path.read_bytes(), bytes(2))
+
+    def test_original_releases_disk_during_network_and_after_error(self):
+        import time
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from compact_capture import CompactCapture
+        worker = CompactCapture(self.store, SimpleNamespace(origin='replay'), None)
+        active = bytearray([hot.CAPTURE_STORAGE, 0])
+        worker.backup_activity = active
+        def transfer(*args, **kwargs):
+            self.assertEqual(active, bytearray([hot.CAPTURE_STORAGE, 0]))
+            raise TimeoutError('fixture')
+        def download(deadline):
+            self.assertEqual(active[1], 1)
+            try:
+                worker._original_request('original', deadline)
+            finally:
+                self.assertEqual(active[1], 1)
+        with patch('compact_capture.request', side_effect=transfer), patch.object(worker, 'download', download):
+            with self.assertRaises(TimeoutError):
+                worker._advance_original(time.monotonic() + 5)
+        self.assertEqual(active, bytearray([hot.CAPTURE_STORAGE, 0]))
 
     def test_backup_waits_for_photo_outcome_without_making_a_gap(self):
         attempt = 'f'*32
