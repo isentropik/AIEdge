@@ -1,3 +1,7 @@
+## 0.2.0-dev162
+
+* Recover the absolute gas meter after a capture gap when both register pointers can be read against their printed graduations. Preserve the failed exposures and their unknown usage.
+
 ## 0.2.0-dev161
 
 - Let the hot backup copy at disk speed between capture writes. Give scheduled photos and queued originals priority whenever they use storage.

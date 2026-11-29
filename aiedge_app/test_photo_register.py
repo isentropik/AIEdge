@@ -54,6 +54,29 @@ def dial_faces(upper=0.43, lower=4.43):
 
 
 class FaceTests(unittest.TestCase):
+    def test_upper_shaft_conflict_requires_a_corroborated_printed_tip_on_each_face(self):
+        from unittest.mock import patch
+        from decimal import Decimal
+        profile, ref, image, doc = dial_faces()
+        positions = [6.18, 1.413, 5.613, 8.898]
+        def fit(upper, lower):
+            def printed(img, diff, item, guess, error, **options):
+                if item is profile["dials"][1]:
+                    return upper if options.get("outer_tip") else None
+                return lower
+            with patch("photo_register.read_face", side_effect=[(1.427, .023), None]), \
+                 patch("photo_register.indexed_tip", return_value=None), \
+                 patch("photo_register.bracketed_tip", side_effect=printed):
+                return hundreds(profile, ref, image, doc, positions, [1, 2])
+        proof = fit((1.460, .009), (5.725, .016))
+        self.assertEqual(proof["fits"][0]["method"], "tip_between_printed_indices")
+        self.assertTrue(any(Decimal(lo) <= Decimal("61564.449") <= Decimal(hi)
+                            for lo, hi in proof["bands_ft3"]))
+        self.assertIsNone(fit(None, (5.725, .016)))
+        self.assertIsNone(fit((1.460, .009), None))
+        self.assertIsNone(fit((1.590, .009), (5.725, .016)))
+        self.assertIsNone(fit((1.460, .009), (6.300, .016)))
+
     def test_covered_upper_index_requires_one_moving_tip_and_two_fixed_neighbors(self):
         y, x = np.indices((480, 640))
         radius = np.hypot(x-320, y-240)/70
