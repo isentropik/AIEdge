@@ -1,3 +1,9 @@
+## 0.2.0-dev160
+
+- Give scheduled capture priority during hot snapshot preparation. Pace staged database and photo I/O and avoid a second full read of the snapshot when building its checksum manifest.
+- Record the time to locate the newly stored photo and commit its capture outcome when a cycle overruns.
+- Reuse validated capture history across ordinary committed photos. Changes to attempts, outcomes or recovery evidence invalidate it transactionally. Continue checking the latest event before every request.
+
 ## 0.2.0-dev159
 
 - Keep scheduled capture running during Supervisor backups. Each hot backup includes a verified snapshot of the capture ledger, meter and archive checkpoints, saved setup, and photo evidence.

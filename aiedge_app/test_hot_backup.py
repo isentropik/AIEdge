@@ -3,6 +3,7 @@ from pathlib import Path
 import shutil
 import tarfile
 import tempfile
+import threading
 import unittest
 
 import hot_backup as hot
@@ -107,6 +108,107 @@ class HotBackupTests(unittest.TestCase):
                 hot.prepare(self.root)
         self.assertFalse((self.root/hot.SEALED).exists())
         self.photo(2)
+
+    def test_capture_commits_while_backup_is_waiting(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest.mock import patch
+        import time
+
+        paused = threading.Event()
+        sleep = time.sleep
+        def pause(seconds):
+            paused.set()
+            sleep(seconds)
+
+        with ThreadPoolExecutor(max_workers=1) as worker, hot.activity_map(self.root/hot.WORK) as active:
+            with patch('hot_backup.time.sleep', side_effect=pause):
+                active[0] = 1
+                future = worker.submit(hot.prepare, self.root)
+                try:
+                    self.assertTrue(paused.wait(5))
+                    self.photo(2)
+                    self.assertFalse(future.done())
+                finally:
+                    active[0] = 0
+                future.result(timeout=10)
+        self.assertEqual(Store(hot.startup(self.extracted())).publication_frame()[0], 2)
+
+    def test_capture_exception_releases_snapshot_and_startup_clears_stale_flag(self):
+        from capture import Collector
+        collector = Collector(self.store, None, 10)
+        collector.backup_work = self.root/hot.WORK
+        with hot.activity_map(collector.backup_work) as observer:
+            def fail():
+                self.assertEqual(observer[0], 1)
+                raise RuntimeError('test capture interruption')
+            collector.once = fail
+            with self.assertRaisesRegex(RuntimeError, 'test capture interruption'):
+                collector.run()
+            self.assertEqual(observer[0], 0)
+            observer[0] = 1
+            hot.startup(self.root)
+            self.assertEqual(observer[0], 0)
+
+    def test_build_hashes_once_and_restore_rechecks_the_recorded_hash(self):
+        from collections import Counter
+        from unittest.mock import patch
+        digested = Counter()
+        digest = hot.SnapshotIO.digest
+        def count(io, path):
+            digested[path] += 1
+            return digest(io, path)
+        (self.root/hot.STATE/'setting.json').write_bytes(b'{"setting":1}')
+        with patch.object(hot.SnapshotIO, 'digest', count):
+            hot.prepare(self.root)
+        manifest = json.loads((self.root/hot.SEALED/'manifest.json').read_bytes())
+        self.assertEqual(len(digested), len(manifest['files']))
+        self.assertEqual(set(digested.values()), {1})
+        restore = self.extracted()
+        (restore/hot.SEALED/'state/setting.json').write_bytes(b'{"setting":2}')
+        with self.assertRaisesRegex(ValueError, 'hash mismatch'):
+            hot.startup(restore)
+
+    def test_retained_hash_shared_by_compact_and_full_event_requires_photo(self):
+        self.photo(2)
+        with self.store.connect() as db:
+            sha = db.execute('SELECT sha256 FROM frames WHERE frame_id=?',('1',)).fetchone()[0]
+            db.execute('UPDATE frames SET sha256=? WHERE frame_id=?',(sha,'2'))
+            db.execute('CREATE TABLE compact_exposures(event_id INTEGER PRIMARY KEY)')
+            db.execute('INSERT INTO compact_exposures VALUES(1)')
+        (self.store.root/'images'/(sha+'.jpg')).unlink()
+        with self.assertRaisesRegex(ValueError, 'ledger photo missing'):
+            hot.prepare(self.root)
+        with self.store.connect() as db:
+            db.execute('INSERT INTO compact_exposures VALUES(2)')
+        hot.prepare(self.root)
+
+    def test_camera_wait_distinguishes_concurrent_original_and_restores_storage_priority(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import time
+        from compact_capture import CompactCapture
+
+        worker = CompactCapture(self.store, SimpleNamespace(origin='replay',require_capture=lambda: None), None)
+        active = bytearray([1])
+        worker.backup_activity = active
+        for pending in (False, True):
+            worker.original_pending = pending
+            def fail_request(*args, **kwargs):
+                self.assertEqual(active[0], hot.CAMERA_AND_ORIGINAL if pending else hot.CAMERA_ONLY)
+                raise ValueError('test interrupted transfer')
+            with patch('compact_capture.request', side_effect=fail_request), patch.object(worker, '_while_settling'):
+                with self.assertRaisesRegex(ValueError, 'interrupted transfer'):
+                    worker.collect(time.monotonic())
+            self.assertEqual(active[0], 1)
+
+    def test_write_rate_with_competing_original(self):
+        from unittest.mock import patch
+        active = bytearray([hot.CAMERA_AND_ORIGINAL])
+        io = hot.SnapshotIO(active)
+        with patch('hot_backup.time.monotonic',return_value=0), patch('hot_backup.time.sleep') as sleep:
+            io.last = 0
+            io.account(1024**2)
+            sleep.assert_called_once_with(1024**2 / hot.ORIGINAL_BYTES_PER_SECOND)
 
     def test_backup_waits_for_photo_outcome_without_making_a_gap(self):
         attempt = 'f'*32

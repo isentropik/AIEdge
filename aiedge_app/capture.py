@@ -61,6 +61,7 @@ class Store:
             db.execute('CREATE TABLE IF NOT EXISTS failures(received_at TEXT,error TEXT)')
             import capture_recovery
             capture_recovery.initialize(db)
+            self.admission=capture_recovery.AdmissionHistory()
             # Check the existing schema before committing any initialization writes.
             db.execute('SELECT camera,frame_id,captured_at,received_at,sha256,bytes,training_allowed FROM frames LIMIT 0')
             db.execute('SELECT received_at,error FROM failures LIMIT 0')
@@ -390,6 +391,7 @@ class StorageLowSpace(ValueError):
 
 class Collector:
     def __init__(self,store,camera,interval,*,recovery_floor=1):
+        self.backup_work=None
         self.store,self.camera,self.interval=store,camera,interval;self.stop=threading.Event();self.missed_slots=0;self.last_error=None;self.camera_state={'state':'not_checked'}
         self.schedule_lock=threading.Lock();self.late_cycles=0;self.overruns=[];self.last_cycle_attempt=None
         self.cycle_phases={}
@@ -400,7 +402,9 @@ class Collector:
         self.transfer_attempt=None;self.transfer_failures=0;self.transfer_not_before=0
         self.storage_attempt=None;self.storage_wait=False
         import capture_recovery
-        with store.connect() as db:reason,self.rejections=capture_recovery.readiness(db,recovery_floor)
+        with store.lock,store.connect() as db:
+            db.execute('BEGIN')
+            reason,self.rejections=capture_recovery.readiness(db,recovery_floor,store.admission)
         if reason:self.recovery_state='held';self.last_error={'error':reason};self.stop.set()
         if reason=='unknown_capture_outcome':
             try:
@@ -588,9 +592,12 @@ class Collector:
                 blob,headers=self.camera.capture()
                 added=self.store.add(self.camera.origin,blob,headers,request_started=request_started)
             if not added:raise ValueError('capture_duplicate_response')
+            stored=time.monotonic()
             event,_=self.store.publication_frame()
+            located=time.monotonic()
             if event!=after+1:raise ValueError('capture_event_ownership_conflict')
             capture_recovery.finish(self.store,attempt,'committed',event)
+            self.cycle_phases.update(publication_lookup_s=round(located-stored,3),outcome_commit_s=round(time.monotonic()-located,3))
             self.last_error=None
             self.recovery_state='ready'
             self.readiness_failures=0;self.readiness_retry_delay=0
@@ -729,6 +736,13 @@ class Collector:
         self.readiness_retry_delay=0
         self.transfer_not_before=time.monotonic()+self.interval
     def run(self):
+        if self.backup_work is None:
+            return self._run(None)
+        from hot_backup import activity_map
+        with activity_map(self.backup_work) as active:
+            return self._run(active)
+
+    def _run(self, active):
         planned_light_start=None
         while not self.shutdown.is_set():
             if self.stop.is_set():
@@ -747,7 +761,16 @@ class Collector:
                 # Start lighting before the desired exposure. Never change the time
                 # stored on a frame to match the planned slot.
                 compact.nominal_slot=(planned_light_start if planned_light_start is not None else started)+LIGHT_SETTLE_SECONDS
-            self.once();current=time.monotonic()
+                if active is not None:
+                    compact.backup_activity = active
+            if active is not None:active[0]=1
+            try:
+                self.once()
+            finally:
+                if active is not None:active[0]=0
+                if compact and active is not None:
+                    compact.backup_activity = None
+            current=time.monotonic()
             if self.stop.is_set():continue
             due=started+self.interval
             if current>due:
