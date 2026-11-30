@@ -2,6 +2,8 @@
 'use strict';
 const $=id=>document.getElementById(id);
 const captureErrors={
+ capture_database_retry:'The capture database was temporarily unavailable. The missed photo is recorded as a gap. Capture will try the next scheduled slot.',
+ OperationalError:'Capture paused after a local database error. The last confirmed photo is shown.',
  transfer_context_changed:'Capture paused. Recovery settings or software changed after a photo transfer was interrupted. Review the gap to resume capture.',
  unknown_capture_outcome:'Capture paused. The app could not confirm that the last photo was saved. Review the gap to resume capture.',
  ConnectionResetError:'Capture connection reset. The attempt is recorded as unknown.',

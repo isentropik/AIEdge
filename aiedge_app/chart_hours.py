@@ -304,6 +304,7 @@ class ChartHours:
         self.build_lock = Lock()
         self.stopping = Event()
         self.last_profile = None
+        self.held_checked_at = None
 
     def page(self, entity, start, end):
         history = self.fetch(entity,start,end)
@@ -414,11 +415,25 @@ class ChartHours:
         return dict(end=stamp,zone=zone_name,window=window,start=start,close=end,midnight=millis(midnight),
                     points=samples,openings=openings,blocked=blocked,ceiling=flow_ceiling(document,policy))
 
-    @staticmethod
-    def profile_key(zone,usage,document,policy):
+    def profile_key(self,zone,usage,document,policy,*,cuts=None):
         archive=(usage or {}).get('movement_history') or {}
-        if not archive.get('format') or not document:
+        if not document:
             return None
+        if not archive.get('format'):
+            # The opening balance has no daily movement archive. A held
+            # register still identifies one exact photo and one set of bounds.
+            absolute=(usage or {}).get('absolute_nominal') or {}
+            if (archive or absolute.get('status')!='held_at_last_reading' or
+                    absolute.get('method')!='photo_anchored_fine_dial' or chart_head(usage or {}) is not absolute):
+                return None
+            at=datetime.fromisoformat(absolute['measured_at']).astimezone(timezone.utc)
+            # A failure discovered while the meter is held still changes the
+            # chart. Cover the same earliest opening as the full profile.
+            if cuts is None:
+                local=ZoneInfo(zone)
+                first=datetime.combine((at-timedelta(hours=29)).astimezone(local).date(),time.min,local)
+                cuts=sorted(self.breaks(first.astimezone(timezone.utc)-timedelta(minutes=11),at+timedelta(minutes=12)))
+            return ['held_register',zone,absolute,usage.get('daily_nominal'),document,policy,cuts]
         return [zone,archive['format'],archive.get('dial_from'),archive.get('dial_gaps',[]),
                 (usage.get('absolute_nominal') or {}).get('method'),document,policy]
 
@@ -430,7 +445,11 @@ class ChartHours:
                 raise InterruptedError('chart_shutdown')
             with self.profile_lock:
                 cached = self.last_profile
-            if key and cached and cached[0] == key:
+                checked=self.held_checked_at
+            # Reconcile later-arriving evidence in the background of first
+            # paint even if HA keeps publishing the very same held reading.
+            fresh=key and (key[0]!='held_register' or checked is not None and clock.monotonic()-checked<600)
+            if fresh and cached and cached[0] == key:
                 data = cached[1]
                 local = datetime.fromtimestamp(stamp/1000, ZoneInfo(zone))
                 tick = millis(local.replace(minute=local.minute//10*10, second=0, microsecond=0))
@@ -745,11 +764,15 @@ class ChartHours:
                 from chart_rate_photos import comparison_allowance
                 from reading_format import validate
                 result['registerProfile']['intervalEvidence'] = comparison_allowance(document,validate(document)[1],policy) is not None
-            key = self.profile_key(zone_name,usage,document,policy)
+            key = self.profile_key(zone_name,usage,document,policy,cuts=cuts)
+            held=key and key[0]=='held_register'
+            if held and stamp!=millis(datetime.fromisoformat(key[2]['measured_at'])):
+                key=None  # Browsing another period cannot evict the held photo.
             if key and not missing and result['registerProfile']['points']:
                 with self.profile_lock:
-                    if self.last_profile is None or self.last_profile[1]['end']<=stamp:
+                    if held or self.last_profile is None or self.last_profile[1]['end']<=stamp:
                         self.last_profile = key,result
+                        self.held_checked_at=clock.monotonic() if held else None
         return result
 
 

@@ -202,6 +202,39 @@ class ChartHoursTests(unittest.TestCase):
         different={'movement_history':{'format':'b','dial_from':[1,2]}}
         self.assertNotIn('asOf',api.published_window(end,'UTC','1',different,doc,{}))
 
+    def test_held_photo_without_daily_archive_reuses_only_its_own_rates(self):
+        from unittest.mock import patch
+        rows=self.rows([(i*300,1000+i) for i in range(-670,3)])
+        def fetch(entity,start,end):
+            return [[r for when,r in rows if entity==self.meter and start<=when<end]]
+        api=ChartHours(self.meter,self.daily,fetch)
+        end=millis(self.hour)
+        doc={'unit':'other','dials':[{'value_per_revolution':5,'position_error':.1}]}
+        held=dict(status='held_at_last_reading',method='photo_anchored_fine_dial',
+                  measured_at=self.hour.isoformat(),event_id=23,source_sha256='a'*64,value_ft3='1000')
+        usage=dict(absolute_nominal=held,daily_nominal=dict(method='calendar_day_opening',timezone='UTC'))
+        full=api.prepared(end,'UTC',usage,doc,{})
+        api.snapshot(end+3600000,'UTC',usage,doc,{},profile=True)
+        with patch.object(api,'readings',side_effect=AssertionError('history read')):
+            self.assertIs(api.prepared(end,'UTC',usage,doc,{}),full)
+            for scale in ('1','6','12','24','today'):
+                self.assertIn('registerProfile',api.published_window(end,'UTC',scale,usage,doc,{}))
+            for change in (dict(event_id=24),dict(source_sha256='b'*64),dict(value_ft3='1001'),
+                           dict(upper_ft3='1002'),dict(status='observed'),dict(source_sha256='unknown')):
+                with self.subTest(change=change), self.assertRaisesRegex(AssertionError,'history read'):
+                    api.prepared(end,'UTC',dict(usage,absolute_nominal=dict(held,**change)),doc,{})
+            for changed in (dict(daily_nominal=dict(timezone='UTC')),dict(movement_history={'format':'new','dial_gaps':[[1,2]]})):
+                with self.assertRaisesRegex(AssertionError,'history read'):
+                    api.prepared(end,'UTC',dict(usage,**changed),doc,{})
+            with self.assertRaisesRegex(AssertionError,'history read'):
+                api.prepared(end,'UTC',usage,doc,{'slow_allowance_ft3':6})
+            with patch.object(api,'breaks',return_value=[end-60000]), self.assertRaisesRegex(AssertionError,'history read'):
+                api.published_window(end,'UTC','6',usage,doc,{})
+            api.held_checked_at-=601
+            self.assertIn('registerProfile',api.published_window(end,'UTC','6',usage,doc,{}))
+            with self.assertRaisesRegex(AssertionError,'history read'):
+                api.prepared(end,'UTC',usage,doc,{})
+
     def test_window_http_route_validates_scale_and_keeps_full_history_separate(self):
         from service import handler
         from unittest.mock import Mock

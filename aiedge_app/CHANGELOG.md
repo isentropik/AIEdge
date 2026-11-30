@@ -1,3 +1,8 @@
+## 0.2.0-dev169
+
+- Reuse verified chart rates for a held meter photo when the daily movement archive is unavailable.
+- Preserve the missed photo and try the next scheduled slot once after a transient database conflict before a capture request. Record the SQLite code and capture phase for database failures.
+
 ## 0.2.0-dev168
 
 - Show the prior day's capture-gap markers after midnight by looking them up with the sourced meter photo when the opening balance has no photo ID.
