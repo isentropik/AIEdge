@@ -11,6 +11,7 @@
   const shiftDay = (day, n) => new Date(Date.parse(day) + n * dayMs).toISOString().slice(0, 10);
   let days = 7, end = '', data, pending, visible = false, selected = -1, positions = [];
   let retryAfter = 0;
+  let latestReading = null;
 
   function element(name, attrs, label) {
     const node = document.createElementNS('http://www.w3.org/2000/svg', name);
@@ -75,6 +76,42 @@
     inspect(selected < data.points.length ? selected : -1);
   }
 
+  function renderPoints() {
+    const lastPoint = data.points.at(-1);
+    plot.hidden = !lastPoint;
+    if (!lastPoint) {
+      status.textContent = 'No recorded readings in this period.';
+    } else {
+      const detail = ['Daily closing readings'];
+      if (data.points[0].day > data.start) detail.push('From ' + civilDate.format(Date.parse(data.points[0].day)));
+      if (lastPoint.kind === 'latest') detail.push('Latest at ' + new Date(lastPoint.at).toLocaleTimeString(undefined,
+        {timeZone:data.zone,hour:'numeric',minute:'2-digit',timeZoneName:'short'}));
+      status.textContent = detail.join(' · ');
+    }
+    draw();
+  }
+
+  function updateLatest(checkRollover) {
+    if (end || !data || !latestReading) return false;
+    const {at,value} = latestReading;
+    const stamp = Date.parse(at), last = data.points.at(-1);
+    if (last?.kind === 'latest') {
+      const prior = Date.parse(last.at);
+      if (stamp < prior || (stamp === prior && value === last.value)) return false;
+    }
+    const day = new Intl.DateTimeFormat('sv-SE',{timeZone:data.zone}).format(stamp);
+    if (day !== data.today) {
+      // Recorder supplies yesterday's close and the new window at local midnight.
+      if (checkRollover && day > data.today) load();
+      return false;
+    }
+    const point = {kind:'latest',day,at,value};
+    if (last?.kind === 'latest') data.points[data.points.length-1] = point;
+    else data.points.push(point);
+    if (stamp > Date.parse(data.endAt)) data.endAt = at;
+    return true;
+  }
+
   async function load() {
     pending?.abort();
     const request = new AbortController();
@@ -100,18 +137,8 @@
       id('register-period').textContent = civilDate.formatRange(new Date(data.start),new Date(data.end));
       previous.disabled = false;
       next.disabled = data.end >= data.today;
-      plot.hidden = !data.points.length;
-      const lastPoint = data.points.at(-1);
-      if (!lastPoint) {
-        status.textContent = 'No recorded readings in this period.';
-      } else {
-        const detail = ['Daily closing readings'];
-        if (data.points[0].day > data.start) detail.push('From ' + civilDate.format(Date.parse(data.points[0].day)));
-        if (lastPoint.kind === 'latest') detail.push('Latest at ' + new Date(lastPoint.at).toLocaleTimeString(undefined,
-          {timeZone:data.zone,hour:'numeric',minute:'2-digit',timeZoneName:'short'}));
-        status.textContent = detail.join(' · ');
-      }
-      draw();
+      updateLatest(false);
+      renderPoints();
     } catch (error) {
       if (pending !== request || error.name === 'AbortError') return;
       status.textContent = 'Meter history could not be loaded.';
@@ -154,13 +181,19 @@
   new IntersectionObserver(entries => {
     visible=entries[0].isIntersecting;
     if (visible && !pending) load();
-  }).observe(id('register-history-title'));
+    else if (visible && updateLatest(true)) renderPoints();
+  }).observe(id('register-history-title').closest('section'));
   function refreshHistory() {
     if (visible) load();
     else { pending?.abort(); pending=null; }
   }
   id('refresh').addEventListener('click',refreshHistory);
   window.addEventListener('aiedge-overview-ready',event => {
+    const reading = event.detail.registerReading;
+    if (!reading) latestReading = null;
+    else if (Number.isFinite(reading.value) && Date.parse(reading.at) <= Date.now() &&
+             (!latestReading || Date.parse(reading.at) >= Date.parse(latestReading.at))) latestReading = reading;
     if (event.detail.reconnected || (visible && retryAfter && Date.now()>=retryAfter)) refreshHistory();
+    else if (visible && updateLatest(true)) renderPoints();
   });
 })();

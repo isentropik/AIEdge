@@ -316,6 +316,7 @@ function renderAbsolute(absolute, zone) {
  setOptional('absolute-status', estimated ? (absolute.status==='held_at_last_reading'?'Last supported estimate':'Estimate')+' · Photo + fine dial' : coarse ? (absolute.status==='held_at_last_reading'?'Last photo reading · ':'')+'100 ft³ resolution' : valid ? {partial_coverage:'Partial coverage',held_at_last_reading:'Held at last measurement'}[absolute.status] || '' : '');
  setOptional('absolute-time', valid ? measuredLine(end, zone) : '');
  bindReading('absolute-value', valid && end, absolute?.value_ft3);
+ return valid ? {at:end.captured_at,value:Number(absolute.value_ft3)} : null;
 }
 
 function renderHistory(segment, daily, zone, policy) {
@@ -378,7 +379,7 @@ function render(state) {
    usage.movement_history?.format?JSON.stringify([usage.movement_history.format,usage.movement_history.dial_from,
      absolute?.method,currentHeadline?.day,usage.movement_history.dial_gaps??[]]):null,register);
  if (['','#overview'].includes(location.hash)) window.AIEdgeCharts?.day(other ? null : usage.daily||usage.chart_daily,other ? null : currentHeadline,completeHour(usage.recent)?usage.recent:null);
- renderAbsolute(usage.absolute_nominal, zone);
+ const registerReading=renderAbsolute(usage.absolute_nominal, zone);
  renderChartHeadline();
  if (mqtt?.overview_connected === false || mqtt?.nominal_error) {
    if (sourceOf(usage.daily_nominal)) setOptional('usage-assumption',[$('usage-assumption').textContent,'Last published'].filter(Boolean).join(' · '));
@@ -389,6 +390,7 @@ function render(state) {
  renderRecent(other?null:usage.recent,other?null:usage.daily||usage.chart_daily,other?null:usage.chart_period_reference||null);
  renderResumed(usage.resumed);
  renderHistory(usage.historical, usage.daily, zone, mqtt?.overview_policy);
+ return other ? null : registerReading;
 }
 window.AIEdgeIntegration={render,renderChartHeadline};
 if(location.hash==='#settings')load();

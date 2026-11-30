@@ -1,3 +1,7 @@
+## 0.2.0-dev165
+
+* Update today's point and timestamp in meter reading history as the overview receives readings. Keep the selected period and daily closing readings.
+
 ## 0.2.0-dev164
 
 * Reconnect an open dashboard to Home Assistant after its add-on session expires, keeping the selected chart in place.

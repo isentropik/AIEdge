@@ -26,6 +26,72 @@ const state={captures:1,unique_images:1,failures:0,capture_enabled:true,interval
  latest:null,recognition:{state:'estimated',dial_positions:[]},reading:{state:'estimated',value:123},
  camera:{state:'ready'},storage:{state:'ready',free_bytes:1024**3},mqtt:{state:'connected'}};
 const page={items:[],next_before:null};
+
+function registerFixture() {
+ const elements=new Map();
+ function get(id) {
+   if(!elements.has(id))elements.set(id,new Element());
+   return elements.get(id);
+ }
+ const updates={},requests=[];
+ let intersection;
+ const plot=get('register-plot');
+ plot.clientWidth=700;
+ get('register-history-title').closest=()=>get('history-section');
+ const context={window:{addEventListener:(name,fn)=>{updates[name]=fn;}},
+   document:{getElementById:get,querySelectorAll:()=>[],createElementNS:()=>new Element()},
+   IntersectionObserver:class {constructor(fn){intersection=fn;} observe(){}},
+   ResizeObserver:class {observe(){}},AbortController,URLSearchParams,
+   fetch:(url)=>new Promise(resolve=>requests.push({url,resolve}))};
+ vm.runInNewContext(fs.readFileSync(path.join(__dirname,'register-history.js'),'utf8'),context);
+ return {get,requests,
+   visible:on=>intersection([{isIntersecting:on}]),
+   reading:(at,value)=>updates['aiedge-overview-ready']({detail:{registerReading:{at,value}}}),
+   finish:async(data)=>{requests.at(-1).resolve(response(data));await tick();},
+   dots:()=>plot.querySelector('svg').children.filter(n=>Object.hasOwn(n.attributes,'cx'))};
+}
+function registerWeek(start='2020-01-01',end='2020-01-07',today=end) {
+ return {start,end,today,startAt:start+'T08:00:00Z',endAt:end+'T23:00:00Z',zone:'America/Los_Angeles',points:[
+   {kind:'close',day:start,at:start+'T23:00:00Z',value:100}]};
+}
+test('meter history keeps the newest overview received during load, skips duplicates, and catches up when visible',async()=>{
+ const app=registerFixture();
+ app.visible(true);
+ app.reading('2020-01-07T23:02:00Z',101);
+ const week=registerWeek();
+ week.points.push({kind:'latest',day:week.end,at:'2020-01-07T23:00:00Z',value:100.5});
+ await app.finish(week);
+ assert.match(app.get('register-status').textContent,/3:02/);
+ app.reading('2020-01-07T23:01:00Z',100.8);
+ const dot=app.dots().at(-1);
+ app.reading('2020-01-07T23:02:00Z',101);
+ assert.equal(app.dots().at(-1),dot);
+ app.visible(false);app.reading('2020-01-07T23:05:00Z',101);
+ assert.equal(app.dots().at(-1),dot);
+ app.visible(true);assert.match(app.get('register-status').textContent,/3:05/);
+ assert.equal(app.dots().length,2);assert.equal(app.requests.length,1);
+});
+test('meter history preserves past periods and gets daily closes from Recorder after local midnight',async()=>{
+ const app=registerFixture();
+ app.visible(true);await app.finish(registerWeek());
+ app.reading('2020-01-08T07:58:00Z',102);
+ assert.match(app.get('register-status').textContent,/11:58/);
+ assert.equal(app.requests.length,1);
+ app.get('register-previous').onclick();
+ assert.match(app.requests.at(-1).url,/end=2019-12-31/);
+ await app.finish(registerWeek('2019-12-25','2019-12-31','2020-01-07'));
+ app.reading('2020-01-08T07:59:00Z',103);
+ assert.equal(app.requests.length,2);assert.equal(app.dots().length,1);
+ assert.doesNotMatch(app.get('register-status').textContent,/Latest/);
+ app.get('register-next').onclick();await app.finish(registerWeek());
+ assert.match(app.get('register-status').textContent,/11:59/);
+ app.reading('2020-01-08T08:01:00Z',104);
+ assert.equal(app.requests.length,4);
+ app.reading('2020-01-08T08:02:00Z',105);
+ await app.finish(registerWeek('2020-01-02','2020-01-08'));
+ assert.match(app.get('register-status').textContent,/12:02/);
+ assert.equal(app.dots().length,2);assert.equal(app.requests.length,4);
+});
 test('page containers cannot trigger browser fragment scrolling for app routes',()=>{
  const html=fs.readFileSync(path.join(__dirname,'index.html'),'utf8');
  for(const route of ['overview','captures','setup','format','settings']){

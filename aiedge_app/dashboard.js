@@ -322,12 +322,12 @@ async function refreshStatus(){
 }
 function acceptUsage(state){
   if(!state?.mqtt || typeof state.mqtt.state!=='string')throw Error('Invalid overview response.');
-  window.AIEdgeIntegration.render(state);
+  const registerReading=window.AIEdgeIntegration.render(state);
   gasMode=state.mqtt.overview_meter || (state.mqtt.state==='disabled'?'other':null);
   lastGas=gasMode==='gas' && Object.values(state.mqtt.usage||{}).some(p=>p?.event_id||p?.through?.event_id)?state:null;
   const notice=$('usage-connection');
   notice.hidden=true;notice.textContent='';
-  window.dispatchEvent(new CustomEvent('aiedge-overview-ready',{detail:{reconnected:overviewUnavailable}}));
+  window.dispatchEvent(new CustomEvent('aiedge-overview-ready',{detail:{reconnected:overviewUnavailable,registerReading}}));
   overviewUnavailable=false;
 }
 async function refreshUsage(){
