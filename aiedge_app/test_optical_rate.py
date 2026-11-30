@@ -6,10 +6,23 @@ from unittest.mock import patch
 
 from chart_rate_photos import ChartRatePhotos, comparison_allowance
 from hourly_photo import replay_hour
-from optical_rate import solve
+from optical_rate import interrupted_volume, solve
 
 
 class OpticalRateTests(unittest.TestCase):
+    def test_real_gap_needs_slow_photos_and_keeps_every_supported_winding(self):
+        def side(times,slow):
+            return [(s*1000,s,.95,1.05,slow) for s in times]
+        left=side([0,10,20,30],20)
+        def measure(right,use):
+            return interrupted_volume(left,right,5000,255000,.47,5,1000,6,(use,0,120))
+        self.assertIsNone(measure(side([230,240,250,260],None),0))
+        one_turn=measure(side([230,240,250,260],20),5)
+        self.assertLess(one_turn['bands'][0][1],6)
+        self.assertGreaterEqual(one_turn['bands'][0][1],5)
+        self.assertIsNone(measure(side([230,240,250,260],20),2.5))
+        self.assertLess(measure(side([230,240,250,260],17),0)['bands'][0][1],1)
+
     @staticmethod
     def replay(phases,slow,seconds=11,start=0,end=None):
         rows=[(i*seconds*1000,i*seconds,v-.05,v+.05,s) for i,(v,s) in enumerate(zip(phases,slow))]

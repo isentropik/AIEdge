@@ -278,7 +278,10 @@ def measured_hours(ticks,published,optical,gaps,cuts,splits,register_changes):
         bands = proof.get('bands') or []
         if len(bands) != 1 or proof.get('use') is None:
             continue
-        if (bisect_left(cuts, end+1) != bisect_left(cuts, start+1)
+        interrupted=proof.get('interiorGap')
+        gap_bound=(interrupted and proof.get('basis')=='register' and hour.get('basis')=='register'
+                   and start<interrupted[0]<interrupted[1]<end)
+        if not gap_bound and (bisect_left(cuts, end+1) != bisect_left(cuts, start+1)
                 or any(left < end and start < right for left, right in gaps)):
             continue
         lo, hi = bands[0]
@@ -668,12 +671,22 @@ class ChartHours:
                     if self.stopping.is_set():
                         raise InterruptedError('chart_shutdown')
                     fine_ticks=list(range(a,b+1,600000))
+                    if b==last_tick and registers and b<registers[-1][0]<=stamp:
+                        fine_ticks.append(registers[-1][0])
                     if len(fine_ticks)<2:
                         continue
                     positions={t:boundary(t) for t in fine_ticks}
                     observed=self.ledger.snapshot(fine_ticks,head,document,policy or {},positions,outages)
                     rate_intervals.extend([q['start'],t,q['optical_rate']] for t,q in observed.items() if 'optical_rate' in q)
                     fine_legs.extend(measured_hours(fine_ticks,positions,observed,outages,cuts,splits,register_changes))
+                # At the start of the hour there may be no completed ten-minute
+                # interval in this hour yet.
+                if (registers and last_tick<registers[-1][0]<=stamp and not any(b==registers[-1][0] for _,b,_ in rate_intervals)
+                        and hasattr(self.ledger,'live_tail') and head and head.get('event_id')==registers[-1][3]):
+                    close=registers[-1][0]
+                    tail=self.ledger.live_tail(last_tick,close,head,document,policy)
+                    if tail:
+                        rate_intervals.append([last_tick,close,tail])
             gap_flow = getattr(self.ledger,'gap_flow',None)
             flow = gap_flow(start,stamp,tracked,document,result['flowCeiling']) if gap_flow else []
             result['registerProfile'] = register_profile(stamp, zone, registers, daily, hours, outages,
@@ -688,6 +701,10 @@ class ChartHours:
                     rate_intervals.extend(estimated_rates(db,result['registerProfile'],flow,document,zone,photo_levels,rate_intervals,
                                                           self.ledger.rate_photos,allowance,head['event_id']))
             result['registerProfile']['rateIntervals'] = rate_intervals
+            if self.ledger and document and policy and policy.get('slow_allowance_ft3'):
+                from chart_rate_photos import comparison_allowance
+                from reading_format import validate
+                result['registerProfile']['intervalEvidence'] = comparison_allowance(document,validate(document)[1],policy) is not None
             key = self.profile_key(zone_name,usage,document,policy)
             if key and not missing and result['registerProfile']['points']:
                 with self.profile_lock:

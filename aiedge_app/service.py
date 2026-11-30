@@ -230,6 +230,25 @@ def handler(store,ingress,collector,recognition=None,setup=None,reading_format=N
                     self.reply({'error':'trial_request_id_invalid'},400);return
                 result.update(trial.availability() if trial else {'can_start':False,'block_reason':'trial_unavailable'})
                 self.reply(result);return
+            if route=='/api/chart-tail':
+                from zoneinfo import ZoneInfo
+                try:
+                    query=urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query,keep_blank_values=True,max_num_fields=1)
+                    if set(query)!={'end'} or len(query['end'])!=1:raise ValueError()
+                    end=int(query['end'][0])
+                except ValueError:
+                    self.reply({'error':'invalid_chart_time'},400);return
+                usage=chart_usage(end) or (mqtt_output.status().get('usage',{}) if mqtt_output else {})
+                state=usage.get('absolute_nominal') or {}
+                zone=(usage.get('daily_nominal') or {}).get('timezone')
+                if (not state or not zone or not chart_hours or not chart_hours.ledger or not reading_format
+                        or millis(capture_time.fromisoformat(state['measured_at']))!=end):
+                    self.reply({});return
+                local=capture_time.fromtimestamp(end/1000,ZoneInfo(zone))
+                start=millis(local.replace(minute=local.minute//10*10,second=0,microsecond=0))
+                policy=getattr(getattr(mqtt_output,'daily',None),'evidence_policy',{}) or {}
+                proof=chart_hours.ledger.live_tail(start,end,state,reading_format.status()['format'],policy)
+                self.reply(dict(start=start,end=end,event=state['event_id'],digest=state['source_sha256'],proof=proof));return
             if route=='/api/register-history':
                 from datetime import date
                 from http.client import HTTPException

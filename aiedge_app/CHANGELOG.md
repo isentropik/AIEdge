@@ -1,3 +1,8 @@
+## 0.2.0-dev166
+
+- Use photographed slow and fine dial movement to bound an hourly rate across an interior capture gap.
+- Use measured ten-minute volumes and the latest photographed fraction of the hour for the Day rate and cumulative band.
+
 ## 0.2.0-dev165
 
 * Update today's point and timestamp in meter reading history as the overview receives readings. Keep the selected period and daily closing readings.
