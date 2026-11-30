@@ -206,10 +206,15 @@ class ResumeTests(unittest.TestCase):
         clock='a'*32
         exposures=[]
         def acquire():
+            # Simulate a transfer taking time on both sides of the exposure.
+            # A zero-duration fake can put it exactly on the request boundary.
+            time.sleep(.005)
             stamp=datetime.now(timezone.utc)
             tick=int(stamp.timestamp()*1_000_000)
             exposures.append((stamp,tick))
-            if len(exposures)==2:raise recovery.RequestTimeout()
+            if len(exposures)==2:
+                time.sleep(.005)
+                raise recovery.RequestTimeout()
             return self.image,{'X-AIEdge-Frame-Id':f'{clock}-{tick:x}','X-AIEdge-SHA256':compact.digest(self.image),
                                'X-AIEdge-Clock-Id':clock,'X-AIEdge-Capture-Monotonic-Us':str(tick),
                                'X-AIEdge-Captured-At':stamp.isoformat()}

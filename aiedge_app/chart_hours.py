@@ -458,8 +458,15 @@ class ChartHours:
         missing = []
         photo_levels={} if profile or minutes==60 else None
         replay = getattr(self.ledger, 'register_replay', None) if profile else None
-        sources = {} if replay else None
-        registers = [p for p in self.readings(self.meter,start,fetch_end,zone,False,missing,photo_levels,sources) if p[0]<=stamp]
+        active_head=chart_head(usage or {})
+        active_stamp=active_head.get('measured_at')
+        try:
+            historical=datetime.fromisoformat(active_stamp)>fetch_end
+        except (ValueError,TypeError):
+            historical=False
+        sources = {} if replay or historical else None
+        window_readings=self.readings(self.meter,start,fetch_end,zone,False,missing,photo_levels,sources)
+        registers = [p for p in window_readings if p[0]<=stamp]
         archive=(usage or {}).get('movement_history') or {}
         tracked=(usage or {}).get('daily_nominal') or {}
         uses_archive=(tracked.get('method')=='nominal_meter_movement_v1' and archive.get('points')
@@ -528,7 +535,12 @@ class ChartHours:
             cursor += timedelta(minutes=1)
         published={t:boundary(t) for t in ticks}
         offsets = []
-        head=chart_head(usage or {})
+        head=active_head
+        if historical and window_readings:
+            # Use a source from this period for the backward ledger scan, including
+            # the first photo after the closing tick when Recorder has it.
+            last=window_readings[-1]
+            head=sources.get((last[3],last[6])) or head
         optical = self.ledger.snapshot(ticks,head,document,policy or {},published,outages,
                                        archive,offsets,tracked,photo_levels) if self.ledger else {}
         hours = measured_hours(ticks,published,optical,outages,cuts,splits,register_changes)
@@ -648,7 +660,8 @@ class ChartHours:
             result['rateIntervals']=[[q['start'],t,q['optical_rate']] for t,q in optical.items() if 'optical_rate' in q]
         if profile:
             from register_chart import register_profile
-            photos = self.ledger.gap_registers(outages, tracked, document) if self.ledger and document else {}
+            gap_source=head if historical else tracked
+            photos = self.ledger.gap_registers(outages, gap_source, document) if self.ledger and document else {}
             # Recover sub-hour optical anchors only where the absolute series
             # cannot resolve an hour. All zooms consume these same anchors.
             fine_legs = []
@@ -688,10 +701,35 @@ class ChartHours:
                     if tail:
                         rate_intervals.append([last_tick,close,tail])
             gap_flow = getattr(self.ledger,'gap_flow',None)
-            flow = gap_flow(start,stamp,tracked,document,result['flowCeiling']) if gap_flow else []
-            result['registerProfile'] = register_profile(stamp, zone, registers, daily, hours, outages,
-                                                          cuts, photos, result['flowCeiling'], fine_legs,
-                                                          min(document['dials'],key=lambda d:d['value_per_revolution']) if document else None, flow)
+            flow = gap_flow(start,stamp,gap_source,document,result['flowCeiling']) if gap_flow else []
+            def build_profile(readings,brackets=None):
+                return register_profile(stamp,zone,readings,daily,hours,outages,cuts,photos,result['flowCeiling'],
+                                        fine_legs,min(document['dials'],key=lambda d:d['value_per_revolution']) if document else None,
+                                        flow,rate_intervals,brackets)
+            chart=build_profile(registers)
+            rejected=set(map(tuple,chart.get('conflicts',())))
+            disputed=[(a,b,*band) for a,b,q in rate_intervals for band in q.get('bands',[])
+                      if q.get('use') is not None and (a,b,*band) in rejected]
+            if disputed and hasattr(self.ledger,'recovery_brackets') and document:
+                from chart_rate_photos import comparison_allowance
+                from reading_format import validate
+                allowance=comparison_allowance(document,validate(document)[1],policy)
+                alternatives,records=self.ledger.recovery_brackets(registers,sources,document,allowance,disputed)
+                if alternatives:
+                    revised=[]
+                    for row in registers:
+                        bands=alternatives.get(row[0])
+                        if bands:
+                            lo,hi=row[2]
+                            row=(*row[:2],(lo,max(hi,Decimal(str(max(b for _,b in bands))))),*row[3:])
+                        revised.append(row)
+                    recovered=build_profile(revised,alternatives)
+                    # Adopt an alternative only when the joint optical bounds
+                    # eliminate conflicts and never introduce a new one.
+                    if recovered['reconciled'] and set(map(tuple,recovered['conflicts']))<set(map(tuple,chart['conflicts'])):
+                        chart=recovered
+                        chart['disputedAnchors']=records
+            result['registerProfile']=chart
             if flow and getattr(self.ledger,'store',None):
                 from chart_gap_rates import estimated_rates
                 from chart_rate_photos import comparison_allowance

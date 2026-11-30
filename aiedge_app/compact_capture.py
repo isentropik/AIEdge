@@ -17,7 +17,7 @@ from io import BytesIO
 from PIL import Image
 
 from camera_status import unique_object
-from capture import camera_header, now
+from capture import BODY_PROGRESS_SECONDS, camera_header, now
 from capture_recovery import BodyTimeout
 from durable_file import sync_directory
 
@@ -33,6 +33,7 @@ EMPTY_QUEUE_RECHECK_SECONDS = 60
 # Leave room for the camera to commit its queue cursor before replying.
 # Both the idle and light-settling workers can offer this within their existing limits.
 ACK_MIN_SECONDS = 1.25
+ORIGINAL_GET_MIN_SECONDS = 1.9
 
 
 def digest(data):
@@ -414,9 +415,10 @@ class CompactCapture:
         # send a retained chunk during lighting, before the compact response is due.
         end=posted+LIGHT_SETTLE_SECONDS-.30
         if cancel.wait(.18):return
-        while not cancel.is_set() and end-time.monotonic()>.80:
+        while not cancel.is_set():
             try:
-                if not self._advance_original(end):
+                minimum=ACK_MIN_SECONDS if self.confirmed_ack_head is not None else ORIGINAL_GET_MIN_SECONDS
+                if end-time.monotonic()<minimum or not self._advance_original(end):
                     return
             except OriginalWindowEnded:
                 return
@@ -755,16 +757,18 @@ class CompactCapture:
         # Acquisition and repair share one collector. Never start a chunk in the next exposure slot.
         if not self.original_pending and time.monotonic()<self.queue_recheck_at:
             return
-        while not stop.is_set() and due-time.monotonic()>1.25:
+        deadline=due-.25
+        while not stop.is_set() and time.monotonic()<deadline:
             try:
                 with self.camera.operation():
-                    if not self._advance_original(min(due-.25,time.monotonic()+1.5)):
+                    # Check again after taking the camera lock. An already
+                    # verified acknowledgement needs less time than a JPEG.
+                    minimum=ACK_MIN_SECONDS if self.confirmed_ack_head is not None else ORIGINAL_GET_MIN_SECONDS
+                    now_tick=time.monotonic()
+                    if deadline-now_tick<minimum or not self._advance_original(min(deadline,now_tick+BODY_PROGRESS_SECONDS)):
                         break
             except OriginalWindowEnded:
-                # The per-step allowance can expire well before lighting is due.
-                # Start a fresh step if the already-checked ACK still fits.
-                if self.confirmed_ack_head is None or due-.25-time.monotonic()<ACK_MIN_SECONDS:
-                    break
+                break
             except (OSError,ValueError,sqlite3.Error,http.client.HTTPException) as error:
                 self._download_failed(error,'idle')
                 break

@@ -208,6 +208,10 @@ class ChartHoursTests(unittest.TestCase):
         request.path=f'/api/chart-hours?end={stamp}'
         request.read_request()
         charts.snapshot.assert_called_once_with(stamp,'UTC',{},None,{},minutes=60,profile=True)
+        older=stamp-7*24*3600000
+        request.path=f'/api/chart-hours?end={older}'
+        request.read_request()
+        charts.snapshot.assert_called_with(older,'UTC',{},None,{},minutes=60,profile=True)
 
     def test_partial_day_first_frame_sets_level_without_filling_the_overnight_hour(self):
         first=self.hour+timedelta(seconds=25)

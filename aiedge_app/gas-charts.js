@@ -694,7 +694,7 @@ function fetchCalendar(current){
       if(current===calendar&&data.registerProfile?.registerHead)cardCalendar=current;
     }).catch(()=>{current.status='unavailable';current.retryAfter=Date.now()+15000;}).finally(()=>{
       if(current===calendar&&current.status==='ready')requestDetail();
-      if(current===calendar||current===detail||current===browsing?.fine)showSummary(dayView);
+      if(current===calendar||current===detail||current===browsing?.fine||current===browsing?.hourly)showSummary(dayView);
     });
 }
 function loadCalendar(stamp,zone,minutes){
@@ -727,6 +727,8 @@ function rememberWindow(current,scale,start,end){
       rateIntervals:(profile.rateIntervals??[]).filter(r=>from<=r[0]&&r[1]<=end),
       estimatedChangeBounds:(profile.estimatedChangeBounds??[]).filter(r=>from<=r[1]&&r[1]<=end),
       reconciled:profile.reconciled,ceiling:profile.ceiling,provisionalFrom:profile.provisionalFrom,intervalEvidence:profile.intervalEvidence,
+      sharedRateBounds:profile.sharedRateBounds,
+      disputedAnchors:(profile.disputedAnchors??[]).filter(q=>from<=q.time&&q.time<=end),
       fineBounds:profile.fineBounds.filter(overlaps),
       changeBounds:(profile.changeBounds??[]).filter(r=>from<=r[1]&&r[1]<=end)}};
   try{sessionStorage.setItem(savedKey(scale),JSON.stringify(saved));}catch{}
@@ -895,6 +897,8 @@ function registerSummary(hourly,start,end,minutes,view,rateDetail=null){
     if(!unknown.some(([l,r])=>l<to&&from<r))return false;
     // Independent readings at both clock boundaries can support an interval
     // average even when the camera missed a photo inside that interval.
+    const covered=opticalRates.get(from+'/'+to)?.interiorGaps;
+    if(covered?.length && unknown.filter(([l,r])=>l<to&&from<r).every(([l,r])=>covered.some(([a,b])=>a===l&&b===r)))return false;
     return !(supported.has(from)&&supported.has(to)) && hours.get(to)?.start!==from && fineBounds.get(from)?.end!==to;
   }
   const opticalRates=new Map((profile.rateIntervals??[]).map(([a,b,proof])=>[a+'/'+b,proof]));
@@ -1040,7 +1044,10 @@ function registerSummary(hourly,start,end,minutes,view,rateDetail=null){
       const upper=Math.min(measuredHigh,absolute?.[1]??Infinity,relative?.[1]??Infinity);
       if(lower>upper)continue;
       if((interpolated||proof.basis==='register') && (proof.use<lower||upper<proof.use))continue;
-      q={use:Math.min(upper,Math.max(lower,proof.use)),bounds:[lower,upper],optical:true,estimated:interpolated||proof.basis==='register'};
+      const delta=register?.use;
+      if(profile.sharedRateBounds && !partial && !interpolated && delta!=null && (delta<lower-.000002||upper+.000002<delta))continue;
+      const preferred=profile.sharedRateBounds && !partial && delta!=null && lower-.000002<=delta && delta<=upper+.000002 ? delta : proof.use;
+      q={use:Math.min(upper,Math.max(lower,preferred)),bounds:[lower,upper],optical:true,estimated:interpolated||['register','estimated_dial'].includes(proof.basis)};
     }else{
       // A cold register-only preview can draw the total while the rate proof loads.
       if(data.published||waitingForRates)continue;
@@ -1068,7 +1075,7 @@ function registerSummary(hourly,start,end,minutes,view,rateDetail=null){
     const stop=stops.get(t);
     Object.assign(stop,{hour:q,range:q.bounds});
   }
-  if(minutes===60 && profile.reconciled){
+  if(minutes===60 && profile.reconciled && !profile.sharedRateBounds){
     const links=[];
     for(let i=1;i<edges.length;i++){
       const from=edges[i-1],t=edges[i],stop=stops.get(t);
@@ -1086,6 +1093,18 @@ function registerSummary(hourly,start,end,minutes,view,rateDetail=null){
       }
     }
     constrainIntervalTotals(links);
+  }
+  if(profile.sharedRateBounds && end!==completedTick(end,zone,minutes)){
+    const final=stops.get(end),prior=stops.get(completedTick(end,zone,minutes));
+    if(final?.hour?.bounds&&final.point&&prior?.point&&openingAt(end)===openingAt(prior.to)){
+      const [lo,hi]=final.hour.bounds,a=prior.point,b=final.point;
+      // Warm partial readings arrive after the server snapshot. Project
+      // forward from its canonical opening without changing a closed tick.
+      if(a[2]!=null&&a[3]!=null&&a[2]+lo<=b[1]+.000002&&b[1]<=a[3]+hi+.000002){
+        b[2]=Math.max(b[2]??0,Math.min(b[1],a[2]+lo));
+        b[3]=Math.min(b[3]??Infinity,Math.max(b[1],a[3]+hi));
+      }
+    }
   }
   for(const stop of stops.values()){
     const q=stop.hour, t=stop.to;
@@ -1107,7 +1126,9 @@ function registerSummary(hourly,start,end,minutes,view,rateDetail=null){
   const status=minutes<60?minutes+'-min averages':minutes/60+'-hour averages';
   const modeledHere=ordered.some(s=>s.hour?.estimated);
   const disputed=(profile.photoConflicts??[]).filter(q=>start<=q.time&&q.time<=end);
-  const note=disputed.length===1?'Photo and register disagree at '+clock(disputed[0].time,zone):
+  const corrected=(profile.disputedAnchors??[]).find(q=>start<=q.time&&q.time<=end);
+  const note=corrected?'Recovery reading at '+clock(corrected.time,zone)+' checked against adjacent photos':
+    disputed.length===1?'Photo and register disagree at '+clock(disputed[0].time,zone):
     disputed.length?disputed.length+' conflicting photo readings':'';
   $('day-history-status').textContent=[status,modeledHere?'Hollow dots show estimated rates':'',
     ordered.at(-1)?.hour?.partial?'Includes current partial hour':'',baseAt(end)?.[4]?'Partial daily total':'',note,plottedThrough(ordered,zone)].filter(Boolean).join(' · ');
@@ -1117,7 +1138,8 @@ function registerSummary(hourly,start,end,minutes,view,rateDetail=null){
     end===profile.registerHead?.[0]?profile.registerHead[2]:end===view?.stamp?view.event:null;
   if(endEvent&&!browsing)host.dataset.endEvent=String(endEvent);else delete host.dataset.endEvent;
   drawDay([],start,zone,JSON.stringify(['register',data.end,start,end,minutes,data.published?'published':'verified',rateDetail?.status,hourly.tail?.proof?.bands]),null,hourly.midnight,null,ordered,
-    [],null,null,null,{series,extent,resets,edges,profile:true});
+    unknown.filter(([a,b])=>a<end&&start<b).map(([a,b])=>[Math.max(start,a),Math.min(end,b)]),
+    null,null,null,{series,extent,resets,edges,profile:true});
 }
 function requestChartTail(hourly,head,end){
   if(hourly.tail?.event===head.event_id)return;
@@ -1136,6 +1158,11 @@ function showSummary(view){
   const {zone,midnight,data}=hourly;
   const stamp=browsing?.end??calendarStamp;
   const minutes=rateMinutes(selection),fine=minutes===10;
+  if(browsing && !data && hourly!==calendar){
+    drawDay(null,null,zone,null,hourly.status==='loading'?'Loading selected date…':'History unavailable for this date');
+    updateNavigation(hourly,browsing.start,browsing.end);
+    return;
+  }
   if(!browsing&&(hourly.status==='loading'||hourly.status==='unavailable'&&hourly.preview)){
     const p=hourly.preview;
     if(p&&hourly.stageScale===selection){
@@ -1767,8 +1794,9 @@ function periodWindows(hourly,anchor,value){
     ...(data?.offsets||[]).map(p=>p.time),...(data?.groups||[]).filter(g=>g.length).map(g=>g[0][0])];
   const earliest=Math.min(close,...starts);
   if(value==='today'){
-    const days=[{start:midnight,end:anchor}];
-    for(let end=midnight;end>earliest;){
+    const opening=localOpening(anchor-1,zone);
+    const days=[{start:opening,end:anchor}];
+    for(let end=opening;end>earliest;){
       const start=localOpening(end-1,zone);
       days.push({start,end});
       end=start;
@@ -1783,7 +1811,7 @@ function selectWindow(chosen,windows,hourly,anchor,value){
   const old=browsing;
   visibleSummary=null;
   browsing=null;
-  if(!chosen || chosen.end===windows[0].end && chosen.start===windows[0].start)return;
+  if(!chosen || hourly===calendar && chosen.end===windows[0].end && chosen.start===windows[0].start)return;
   let fine=null;
   if(rateMinutes(value)===10){
     const span=600000;
@@ -1797,7 +1825,7 @@ function selectWindow(chosen,windows,hourly,anchor,value){
         ?previous:loadCalendar(chosen.end,hourly.zone,10);
     }
   }
-  browsing={...chosen,hourly,anchor,fine,view:old?old.view:dayView};
+  browsing={...chosen,hourly,anchor,fine,view:hourly===calendar?(old?old.view:dayView):null};
 }
 let navWindows=[],navKey='',navZone='';
 function movePeriod(index,returnFocus=false){
@@ -1827,11 +1855,10 @@ function updateNavigation(hourly,start,end){
   $('gas-period-row').hidden=false;
   const index=periodIndex();
   $('gas-previous').disabled=index>=windows.length-1;
-  $('gas-next').disabled=!browsing;
+  $('gas-next').disabled=!browsing||index===0;
   $('gas-latest').hidden=!browsing;
   $('gas-period-day').textContent=dateLabel(selection==='today'?start:end);
   $('gas-period-time').textContent=windowLabel({start,end});
-  if(!$('gas-period-picker').hidden)closePicker(false);
 }
 function periodIndex(){
   return browsing?navWindows.findIndex(w=>w.start===browsing.start&&w.end===browsing.end):0;
@@ -1857,14 +1884,39 @@ function openPicker() {
       check.textContent='✓';
       button.append(check);
     }
-    button.addEventListener('click',()=>movePeriod(i,true));
+    button.addEventListener('click',()=>{
+      const next=i===0?0:navWindows.findIndex(period=>period.start===w.start&&period.end===w.end);
+      if(next>=0)movePeriod(next,true);
+    });
     return button;
   });
   $('gas-period-options').replaceChildren(...options);
   $('gas-period-picker').hidden = false;
   $('gas-jump').setAttribute('aria-expanded','true');
-  options[index].focus();
+  const date=$('gas-history-date');
+  const day=new Intl.DateTimeFormat('sv-SE',{timeZone:navZone,year:'numeric',month:'2-digit',day:'2-digit'});
+  date.max=day.format(calendarStamp);
+  date.value=day.format(browsing?.start??calendarStamp);
+  options[index]?.focus();
 }
+function latestPeriod(){
+  browsing=null;visibleSummary=null;navKey='';closePicker(true);
+  requestDetail();showSummary(dayView);
+}
+$('gas-history-date').addEventListener('change',e=>{
+  const day=e.target.value;
+  if(!/^\d{4}-\d{2}-\d{2}$/.test(day)||day>e.target.max)return;
+  if(day===e.target.max){latestPeriod();return;}
+  const noon=Date.parse(day+'T12:00:00Z');
+  if(!Number.isFinite(noon))return;
+  const start=localOpening(noon-offsetAt(noon,navZone),navZone);
+  const end=localOpening(start+36*hourMs,navZone);
+  // The first photo after midnight brackets the selected day's closing tick.
+  const hourly=loadCalendar(Math.min(end+11*60000,calendarStamp),navZone,60);
+  const windows=periodWindows(hourly,end,selection);
+  selectWindow(windows[0],windows,hourly,end,selection);
+  closePicker(true);showSummary(dayView);
+});
 $('gas-scales').querySelectorAll('[data-scale]').forEach(button=>button.addEventListener('click',()=>{
   const select=$('usage-period');
   select.value=button.dataset.scale;
@@ -1872,13 +1924,14 @@ $('gas-scales').querySelectorAll('[data-scale]').forEach(button=>button.addEvent
 }));
 $('gas-previous').addEventListener('click',()=>movePeriod(periodIndex()+1));
 $('gas-next').addEventListener('click',()=>movePeriod(periodIndex()-1));
-$('gas-latest').addEventListener('click',()=>{movePeriod(0);$('gas-jump').focus();});
+$('gas-latest').addEventListener('click',latestPeriod);
 $('gas-jump').addEventListener('click',()=>$('gas-period-picker').hidden ? openPicker() : closePicker(true));
 document.addEventListener?.('pointerdown',e=>{if(!e.target.closest('.jump')) closePicker(false);});
 document.addEventListener?.('focusin',e=>{if(!e.target.closest('.jump')) closePicker(false);});
 const row = $('gas-period-row');
 row.addEventListener('keydown',e=>{
   if(e.key==='Escape' && !$('gas-period-picker').hidden) {e.preventDefault();closePicker(true);return;}
+  if(e.target.id==='gas-history-date')return;
   const n = e.target.closest('#gas-period-options button');
   if(n && ['ArrowUp','ArrowDown'].includes(e.key)) {
     e.preventDefault();

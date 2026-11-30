@@ -88,20 +88,20 @@ def slow_travel(samples, start, end, rate, period, allowance):
     return pointer_at(trace,stamps,end) - pointer_at(trace,stamps,start)
 
 
-def project(clock, rate, turn, slow_turn, allowance, follow_trace):
+def project(clock, rate, turn, slow_turn, allowance, follow_trace, uncertain=None):
     """Intersect both dial measurements, forward flow and the two exact clock ticks."""
-    zones = [empty()]
+    zones = [(empty(),0)]
     previous = clock[0][0]
     group = None
     for index,(time,record,winding) in enumerate(clock):
         limit = rate*(time-previous)
         previous = time
-        for z in zones:
+        for z,_ in zones:
             for i in range(N):
                 if i!=CURRENT:
                     z[i][CURRENT]+=limit
         if isinstance(record,int):
-            for z in zones:
+            for z,_ in zones:
                 mark(z,record)
             continue
         wall,_,lo,hi,slow = record
@@ -111,18 +111,18 @@ def project(clock, rate, turn, slow_turn, allowance, follow_trace):
             if (group is None or max(group[2],slow)-min(group[1],slow)>27
                     or time-group[0]>3600 or (time-group[0])*rate+27+allowance>=slow_turn):
                 group=(time,slow,slow)
-                for z in zones:
+                for z,_ in zones:
                     forget(z,OFFSET)
             else:
                 group=(group[0],min(group[1],slow),max(group[2],slow))
         following={}
-        for z in zones:
+        for z,shift in zones:
             if slow is not None and not (constrain(z,OFFSET,CURRENT,slow+allowance)
                                          and constrain(z,CURRENT,OFFSET,-slow)):
                 continue
             # The origin of the first fine revolution is arbitrary for usage.
-            if follow_trace or index == 0:
-                first = last = winding
+            if follow_trace or index == 0 or uncertain is not None and wall not in uncertain:
+                first = last = winding+shift
             else:
                 first = ceil((-z[CURRENT][ZERO]-hi-EPS)/turn)
                 last = floor((z[ZERO][CURRENT]-lo+EPS)/turn)
@@ -138,10 +138,64 @@ def project(clock, rate, turn, slow_turn, allowance, follow_trace):
                     continue
                 alternatives[:]=[other for other in alternatives if not contains(candidate,other)]
                 alternatives.append(candidate)
-        zones=[z for alternatives in following.values() for z in alternatives]
+        zones=[(z,k-winding) for k,alternatives in following.items() for z in alternatives]
         if not zones or len(zones)>MAX_ZONES:
             return []
-    return merged((max(0.,-z[END][START]),max(0.,z[START][END])) for z in zones)
+    return merged((max(0.,-z[END][START]),max(0.,z[START][END])) for z,_ in zones)
+
+
+def observed_interval(samples,start,end,rate,turn,slow_turn,allowance,breaks=()):
+    """Use observed phase changes on dense runs and branch at every missed or unusually late exposure."""
+    stamps=[r[0] for r in samples]
+    first=max(0,bisect_left(stamps,start)-1)
+    last=bisect_left(stamps,end)
+    if last>=len(samples) or stamps[first]>start:
+        return None
+    times=[r[1] for r in samples]
+    typical=median(b-a for a,b in zip(times,times[1:]))
+    uncertain=set(breaks)
+    for a,b in zip(samples,samples[1:]):
+        if b[1]-a[1]>=2*typical and rate*(b[1]-a[1])+a[3]-a[2]+b[3]-b[2]>=turn:
+            uncertain.add(b[0])
+    travel=slow_travel(samples,start,end,rate,slow_turn,allowance)
+    if travel is None:
+        return None
+    centers=[(r[2]+r[3])/2 for r in samples]
+    trace=unwrapped(centers,turn)
+    delta=pointer_at(trace,stamps,end)-pointer_at(trace,stamps,start)
+    # The relative slow-dial calibration covers 27 ft³ at a time. For
+    # greater travel use the local slow observations inside the projection.
+    if max(abs(travel),abs(delta))<=27 and abs(travel-delta)>allowance:
+        return None
+    clock=[(r[1],r,round((v-p)/turn)) for r,v,p in zip(samples,trace,centers)]
+    marks=[(pointer_at(times,stamps,t),label,None) for t,label in ((start,START),(end,END))]
+    def bounds(records,loose):
+        return project(sorted(records+marks,key=lambda q:q[0]),rate,turn,slow_turn,allowance,False,loose)
+    projected=bounds(clock,uncertain)
+    if not projected and not uncertain and max(trace)-min(trace)>27:
+        # Guard photos can span a different calibration interval. Keep both
+        # bracketing photos and every observation within the requested interval.
+        projected=bounds(clock[first:last+1],uncertain)
+    if not projected:
+        return None
+    if uncertain:
+        # A run with several timeouts can straddle a calibration-group reset.
+        # Independently bound the entire affected span by slow-dial photos on
+        # its two sides, retaining every viable turn within that bound.
+        cuts=[i for i,r in enumerate(samples) if r[0] in uncertain and start<r[0]<end]
+        if cuts and cuts[0]>=2 and len(samples)-cuts[-1]>=2:
+            flanks=interrupted_volume(samples[:cuts[0]],samples[cuts[-1]:],start,end,rate,turn,
+                                      slow_turn,allowance,(max(0.,delta),0.,rate*(end-start)/1000))
+            if flanks:
+                low,high=flanks['bands'][0]
+                projected=[[max(a,low),min(b,high)] for a,b in projected if a<=high and low<=b]
+    # Select the observed winding only when it is physically admissible.
+    # Other feasible windings remain in the outer bounds of the estimate.
+    for lo,hi in projected:
+        if lo-.000001<=max(0,delta)<=hi+.000001:
+            return dict(use=min(hi,max(lo,delta)),bands=[[projected[0][0],projected[-1][1]]],
+                        basis='estimated_dial' if uncertain or len(projected)>1 else 'fine_dial')
+    return None
 
 
 def solve(samples, start, end, rate, turn, slow_turn, allowance, register=None):

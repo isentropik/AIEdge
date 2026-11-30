@@ -17,6 +17,19 @@ class RegisterChartTests(unittest.TestCase):
         v=Decimal(str(value))
         return (t,v,(v-1,v+1),minute+50,False,(epoch,'photo_anchored_fine_dial','fmt','meter','ft3'),'a'*64)
 
+    def test_clock_levels_and_daily_bounds_use_optical_rates_without_a_register_leg(self):
+        rows=[self.register(-10,100),self.register(0,100),self.register(60,101),self.register(120,102)]
+        rates=[[a[0],b[0],dict(use=1.4,bands=[[1.3,1.5]])] for a,b in zip(rows[1:],rows[2:])]
+        end=rows[-1][0]
+        out=register_profile(end,self.zone,rows,[],[],[],[],{},1,rate_intervals=rates)
+        points={p[0]:p[1] for p in out['points']}
+        self.assertTrue(out['sharedRateBounds'])
+        self.assertEqual(out['conflicts'],[])
+        for a,b,_ in rates:self.assertAlmostEqual(points[b]-points[a],1.4,places=5)
+        daily=next(r[2:] for r in out['changeBounds'] if r[:2]==[self.midnight,end])
+        self.assertAlmostEqual(daily[0],2.6,places=5)
+        self.assertAlmostEqual(daily[1],3.,places=5)
+
     def test_modeled_boundary_preserves_observed_gap_and_daily_reset(self):
         rows=[self.register(m,v) for m,v in [(-10,99),(0,100),(10,101),(50,105),(60,106)]]
         a,b=(rows[i][0] for i in (2,3))

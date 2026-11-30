@@ -6,10 +6,20 @@ from unittest.mock import patch
 
 from chart_rate_photos import ChartRatePhotos, comparison_allowance
 from hourly_photo import replay_hour
-from optical_rate import interrupted_volume, solve
+from optical_rate import interrupted_volume, observed_interval, solve
 
 
 class OpticalRateTests(unittest.TestCase):
+    def test_multiple_missed_exposures_use_slow_observations_to_bound_the_whole_span(self):
+        seconds=[0,10,20,30,100,110,190,200,210,220,230,240]
+        samples=[(s*1000,s,.95,1.05,20.) for s in seconds]
+        result=observed_interval(samples,10000,230000,.47,5,1000,6,[100000,190000])
+        self.assertEqual(result['basis'],'estimated_dial')
+        self.assertEqual(result['use'],0)
+        self.assertLess(result['bands'][0][1],6)
+        self.assertGreater(result['bands'][0][1],5)
+        self.assertIsNone(observed_interval([(*r[:4],None) for r in samples],10000,230000,.47,5,1000,6,[100000,190000]))
+
     def test_real_gap_needs_slow_photos_and_keeps_every_supported_winding(self):
         def side(times,slow):
             return [(s*1000,s,.95,1.05,slow) for s in times]
