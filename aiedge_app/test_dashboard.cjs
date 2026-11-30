@@ -32,16 +32,79 @@ test('page containers cannot trigger browser fragment scrolling for app routes',
   assert.ok(html.includes('id="page-'+route+'"'));assert.equal(html.includes('id="'+route+'"'),false);
  }
 });
-function fixture(fetch,physical=false,modules={}){
+function fixture(fetch,physical=false,modules={},browser={}){
  const elements=new Map(),get=id=>{if(!elements.has(id))elements.set(id,new Element());return elements.get(id);};
- const document={getElementById:get,createElement:()=>new Element(),documentElement:{dataset:{}},hidden:true,readyState:'loading',addEventListener(){}};
+ const document={getElementById:get,createElement:()=>new Element(),documentElement:{dataset:{}},hidden:true,readyState:'loading',addEventListener(){},...browser.document};
  const listeners={};
  const window={...modules,addEventListener(name,fn){listeners[name]=fn;},dispatchEvent(){},renderPhysicalReading(reading){get('meter-value').textContent=reading.value===null?'—':String(reading.value);}};
- const context=vm.createContext({document,window,fetch,location:{hash:'#overview'},localStorage:{getItem(){return null;},setItem(){}},AbortSignal,setTimeout,clearTimeout,Date,console,CustomEvent:class{}});
+ const context=vm.createContext({document,window,fetch,location:{hash:'#overview',...browser.location},localStorage:{getItem(){return null;},setItem(){}},URL,AbortSignal,setTimeout,clearTimeout,Date,console,CustomEvent:class{},...browser.clock});
  vm.runInContext(source,context);
  if(physical)vm.runInContext(fs.readFileSync(path.join(__dirname,'reading-format.js'),'utf8'),context);
- return {get,window,location:context.location,listeners};
+ return {get,window,document,location:context.location,listeners};
 }
+
+test('an expired session renews once through the owning HA panel; the regular poll restores fresh data',async()=>{
+ const origin='https://ha.example',pathname='/api/hassio_ingress/example/';
+ const calls=[],renders=[];
+ let poll,valid=false,forbidden=false;
+ const parent={location:{origin,pathname:'/app/local_aiedge'},document:{querySelector:()=>({hass:{callWS:async({type,slug})=>{
+   assert.equal(slug,'local_aiedge');calls.push(type);
+   return type==='supervisor/ingress/info'?{slug,state:'started',ingress_url:pathname}:{session:'sample_session'};
+ }}})}};
+ const app=fixture(async url=>valid&&!forbidden?response(url==='api/overview'?{mqtt:{state:'connected',overview_meter:'gas',usage:{daily_nominal:{event_id:4}}}}:state):
+   {ok:false,status:forbidden?403:401},false,{parent,AIEdgeIntegration:{render:s=>renders.push(s)}},{
+   document:{hidden:false},location:{origin,pathname,protocol:'https:'},clock:{setTimeout:f=>{poll=f;},clearTimeout(){}}});
+ await tick();
+ assert.equal(app.document.cookie,'ingress_session=sample_session;path=/api/hassio_ingress/;SameSite=Strict;Secure');
+ forbidden=true;poll();await tick();poll();await tick();
+ assert.equal(calls.length,2);
+ assert.match(app.get('usage-connection').textContent,/sign-in and app access/);
+ forbidden=false;valid=true;poll();await tick();
+ assert.equal(renders.at(-1).mqtt.usage.daily_nominal.event_id,4);
+ assert.equal(app.get('usage-connection').hidden,true);
+ valid=false;poll();await tick();assert.equal(calls.length,4);
+});
+
+test('embedded dashboards only request sessions for the current, started AIEdge app',async()=>{
+ const origin='http://ha.example',pathname='/api/hassio_ingress/owned/';
+ for(const [parentOrigin,panel,state,route,hidden,infos] of [
+   ['http://elsewhere.example','/local_aiedge','started',pathname,false,0],
+   [origin,'/lovelace','started',pathname,false,0],
+   [origin,'/local_aiedge','started','/api/hassio_ingress/other/',false,1],
+   [origin,'/local_aiedge','startup',pathname,false,1],
+   [origin,'/local_aiedge','started',pathname,true,0]]){
+   const calls=[];
+   const parent={location:{origin:parentOrigin,pathname:panel},document:{querySelector:()=>({hass:{callWS:async({type,slug})=>{
+     calls.push(type);return {slug,state,ingress_url:route};
+   }}})}};
+   const app=fixture(async()=>({ok:false,status:401}),false,{parent,AIEdgeIntegration:{render(){}}},{
+     document:{hidden},location:{origin,pathname},clock:{setTimeout(){},clearTimeout(){}}});
+   await tick();assert.equal(calls.length,infos);assert.ok(calls.every(type=>type==='supervisor/ingress/info'));
+   assert.equal(app.document.cookie,undefined);
+ }
+});
+
+test('a healthy diagnostics read cannot rearm a denied overview, but returning online can',async()=>{
+ const origin='https://ha.example',pathname='/api/hassio_ingress/owned/';
+ const calls=[];
+ let poll,now=0,statusReads=0;
+ const parent={location:{origin,pathname:'/local_aiedge'},document:{querySelector:()=>({hass:{callWS:async({type,slug})=>{
+   calls.push(type);
+   return type==='supervisor/ingress/info'?{slug,state:'started',ingress_url:pathname}:{session:'test_session'};
+ }}})}};
+ const app=fixture(async path=>{
+   if(path==='api/status'){statusReads++;return response(state);}
+   return {ok:false,status:401};
+ },false,{parent,AIEdgeIntegration:{render(){}}},{
+   document:{hidden:false},location:{origin,pathname,protocol:'https:'},
+   clock:{Date:class extends Date {static now(){return now;}},setTimeout:f=>{poll=f;},clearTimeout(){}}});
+ await tick();
+ app.get('capture-operations').open=true;
+ now=20000;poll();await tick();poll();await tick();
+ assert.ok(statusReads>0);assert.equal(calls.length,2);
+ app.listeners.online();await tick();assert.equal(calls.length,4);
+ app.listeners.online();await tick();assert.equal(calls.length,4);
+});
 
 test('leaving a capture cancels its pending review before setup handles the route',async()=>{
  const calls=[];const app=fixture(async url=>response(url==='api/status'?state:page),false,{
