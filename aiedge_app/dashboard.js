@@ -78,7 +78,7 @@ for(const [hash,name] of Object.entries(routes).filter(([hash])=>hash!=='calibra
 window.addEventListener('hashchange',route);
 let busy=false,timer=null,galleryKey=null,imageHash=null,imageFailed=false;
 let historyPage=null,historyCursors=[null],historyBusy=false,historyFailed=false;
-let usageBusy=false,lastGas=null,nextHealthCheck=0,gasMode=null;
+let usageBusy=false,lastGas=null,nextHealthCheck=0,gasMode=null,overviewUnavailable=false;
 let overviewCaptureError;
 function historyPath(){const before=historyCursors[historyCursors.length-1];return 'api/capture-history'+(before?'?before='+before:'');}
 function historyControls(){
@@ -109,8 +109,42 @@ function historyError(error){
 $('history-newer').onclick=()=>moveHistory(false);$('history-older').onclick=()=>moveHistory(true);
 $('latest-image').onerror=()=>{imageFailed=true;$('latest-image').hidden=true;$('empty-image').hidden=false;$('empty-image').querySelector('strong').textContent='Image unavailable';$('empty-image').querySelector('p').textContent='The saved image could not be loaded. Use Refresh to try again.';};
 $('latest-image').onload=()=>{imageFailed=false;$('latest-image').hidden=false;$('empty-image').hidden=true;};
+let ingressRenewal=null, nextIngressCheck=0, ingressDenied=false;
+function pollsOverview(){
+  return activePage==='overview' && window.AIEdgeIntegration && gasMode!=='other';
+}
+function reconnectIngress(){
+  if(ingressDenied)return false;
+  if(ingressRenewal||Date.now()<nextIngressCheck)return true;
+  try{
+    const host=window.parent;
+    if(!host||host===window||host.location.origin!==location.origin)return false;
+    const panel=/^\/(?:(?:app|hassio\/ingress)\/)?((?:[a-z0-9_]+_)?aiedge)\/?$/.exec(host.location.pathname);
+    const hass=host.document.querySelector('home-assistant')?.hass;
+    if(!panel||!hass?.callWS||!/^\/api\/hassio_ingress\/[^/]+\/$/.test(location.pathname))return false;
+    if(document.hidden)return true;
+    const slug=panel[1];
+    nextIngressCheck=Date.now()+15000;
+    // The HA panel authorizes this user for this app. Only renew after one of
+    // our polling GETs was denied. Never retry a settings or capture action.
+    ingressRenewal=(async()=>{
+      const info=await hass.callWS({type:'supervisor/ingress/info',slug});
+      if(info.slug!==slug||info.state!=='started'||new URL(info.ingress_url,location.origin).href!==location.origin+location.pathname)return;
+      const {session}=await hass.callWS({type:'supervisor/ingress/session',slug});
+      if(typeof session!=='string'||!/^[A-Za-z0-9_-]+$/.test(session))return;
+      document.cookie='ingress_session='+session+';path=/api/hassio_ingress/;SameSite=Strict'+(location.protocol==='https:'?';Secure':'');
+      // A second denial with a fresh session needs an access check. A valid
+      // dashboard response rearms recovery for a later independent outage.
+      ingressDenied=true;
+    })().catch(error=>{
+      if(error?.code==='unauthorized'||error?.code==='forbidden')ingressDenied=true;
+    }).finally(()=>{ingressRenewal=null;});
+    return true;
+  }catch{return false;} // Standalone or cross-origin embed.
+}
 async function get(path){
   const response=await fetch(path,{cache:'no-store',signal:AbortSignal.timeout(8000)});
+  const dashboardRead=path===(pollsOverview()?'api/overview':'api/status');
   if(!response.ok){
     let message='Could not load app status.',code='status_unavailable';
     if(response.status===503){
@@ -122,9 +156,14 @@ async function get(path){
         else if(reason==='http_busy'){code=reason;message='The app is busy. Retrying automatically.';}
       }catch{}
     }
+    if(dashboardRead&&(response.status===401||response.status===403)){
+      message=reconnectIngress()?'Reconnecting to Home Assistant…':'Check your Home Assistant sign-in and app access.';
+    }
     const error=Error(message);error.code=code;error.status=response.status;throw error;
   }
-  return response.json();
+  const result=await response.json();
+  if(dashboardRead){ingressDenied=false;nextIngressCheck=0;}
+  return result;
 }
 function renderRecognition(result){
   const r=typeof result==='object'&&result?result:{state:'not_configured'};
@@ -288,6 +327,8 @@ function acceptUsage(state){
   lastGas=gasMode==='gas' && Object.values(state.mqtt.usage||{}).some(p=>p?.event_id||p?.through?.event_id)?state:null;
   const notice=$('usage-connection');
   notice.hidden=true;notice.textContent='';
+  window.dispatchEvent(new CustomEvent('aiedge-overview-ready',{detail:{reconnected:overviewUnavailable}}));
+  overviewUnavailable=false;
 }
 async function refreshUsage(){
   if(usageBusy)return;
@@ -306,10 +347,11 @@ async function refreshUsage(){
     }
   } catch(error){
     const notice=$('usage-connection');
+    overviewUnavailable=true;
     if(error.status===401||error.status===403)lastGas=null;
     if(lastGas)window.AIEdgeIntegration.render(lastGas);
     else if(gasMode!=='other')window.AIEdgeIntegration.render(null);
-    const detail=error.status===401||error.status===403?'Reopen AIEdge from Home Assistant.':
+    const detail=error.status===401||error.status===403?error.message:
       error.code==='storage_startup_failed'||error.code==='storage_unavailable'?error.message:'Retrying automatically.';
     notice.textContent=(lastGas?'Stale · Showing the last received gas readings. ':'Gas readings could not be loaded. ')+detail;
     notice.hidden=false;
@@ -317,7 +359,7 @@ async function refreshUsage(){
 }
 function refresh(){
   clearTimeout(timer);
-  if(activePage==='overview' && window.AIEdgeIntegration && gasMode!=='other'){
+  if(pollsOverview()){
     refreshUsage();
     if($('capture-operations').open)refreshStatus();
   } else refreshStatus();
@@ -328,9 +370,16 @@ $('capture-operations').addEventListener('toggle',()=>{if(activePage==='overview
 $('refresh').onclick=()=>{if(imageFailed){imageHash=null;$('latest-image').removeAttribute('src');}galleryKey=null;window.dispatchEvent(new CustomEvent('aiedge-refresh-images',{detail:activePage}));refresh();};
 window.addEventListener('aiedge-reading-format-saved',refresh);
 window.addEventListener('aiedge-calibration-saved',refresh);
-document.addEventListener('visibilitychange',()=>{
-  clearTimeout(timer);if(!document.hidden)refresh();
-});
+function resumePolling(){
+  clearTimeout(timer);
+  if(document.hidden)return;
+  // The last session can expire while the device sleeps or the network is down.
+  // The renewal cooldown still applies when the connection or visibility flaps.
+  ingressDenied=false;
+  refresh();
+}
+document.addEventListener('visibilitychange',resumePolling);
+window.addEventListener('online',resumePolling);
 if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',route,{once:true});
 else route();
 refresh();

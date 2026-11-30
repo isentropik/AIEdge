@@ -1,3 +1,7 @@
+## 0.2.0-dev164
+
+* Reconnect an open dashboard to Home Assistant after its add-on session expires, keeping the selected chart in place.
+
 ## 0.2.0-dev163
 
 * Resume an interrupted compact-photo download at the first missing byte. Use measured response time to budget retries within the existing 30-second deadline. Verify the complete packet before saving the photo.

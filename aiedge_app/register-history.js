@@ -10,6 +10,7 @@
   const civilDate = new Intl.DateTimeFormat(undefined, {month:'short', day:'numeric', year:'numeric', timeZone:'UTC'});
   const shiftDay = (day, n) => new Date(Date.parse(day) + n * dayMs).toISOString().slice(0, 10);
   let days = 7, end = '', data, pending, visible = false, selected = -1, positions = [];
+  let retryAfter = 0;
 
   function element(name, attrs, label) {
     const node = document.createElementNS('http://www.w3.org/2000/svg', name);
@@ -78,6 +79,7 @@
     pending?.abort();
     const request = new AbortController();
     pending = request;
+    retryAfter = 0;
     data = null;
     inspect(-1);
     svg.replaceChildren();
@@ -113,6 +115,7 @@
     } catch (error) {
       if (pending !== request || error.name === 'AbortError') return;
       status.textContent = 'Meter history could not be loaded.';
+      retryAfter = Date.now()+15000;
       retry.hidden = false;
       next.disabled = !end;
     }
@@ -152,5 +155,12 @@
     visible=entries[0].isIntersecting;
     if (visible && !pending) load();
   }).observe(id('register-history-title'));
-  id('refresh').addEventListener('click',() => { if (visible) load(); else pending=null; });
+  function refreshHistory() {
+    if (visible) load();
+    else { pending?.abort(); pending=null; }
+  }
+  id('refresh').addEventListener('click',refreshHistory);
+  window.addEventListener('aiedge-overview-ready',event => {
+    if (event.detail.reconnected || (visible && retryAfter && Date.now()>=retryAfter)) refreshHistory();
+  });
 })();
