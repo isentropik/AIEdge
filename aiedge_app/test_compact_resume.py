@@ -1,5 +1,8 @@
 import time
 import unittest
+import json
+import struct
+from datetime import datetime,timezone
 from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -24,11 +27,17 @@ class Reply(BytesIO):
             raise TimeoutError()
         return data
 
+    def read(self, count=-1):
+        data = super().read(count)
+        if self.truncated and len(data)<count:
+            raise TimeoutError()
+        return data
+
 
 class ResumeTests(unittest.TestCase):
     setUp = fixtures.CompactTests.setUp
 
-    def run_capture(self, *, missing=526, feature=True, fault=None):
+    def run_capture(self, *, missing=526, feature=True, fault=None, interval=None):
         payload = self.data
         sha = compact.digest(payload)
         self.calls = []
@@ -46,6 +55,8 @@ class ResumeTests(unittest.TestCase):
                           'X-AIEdge-Anchor': '1', 'X-AIEdge-SHA256': sha}
                 if feature:
                     fields['X-AIEdge-Compact-Replay'] = '1'
+                if fault=='slow_headers':
+                    advance(9)
                 return Reply(payload[:len(payload)-missing], fields, truncated=True)
             self.assertEqual(req.selector, '/api/v1/compact/part')
             self.assertEqual(req.get_header('X-aiedge-sha256'), sha)
@@ -59,6 +70,9 @@ class ResumeTests(unittest.TestCase):
             if fault == 'timeout':
                 advance(timeout)
                 raise TimeoutError()
+            if fault=='slow_headers':
+                advance(min(4.5,timeout))
+                if timeout<4.5:raise TimeoutError()
             if fault == 'second_chunk_once' and len(self.deadlines)==2:
                 advance(timeout)
                 raise TimeoutError()
@@ -69,12 +83,20 @@ class ResumeTests(unittest.TestCase):
             if fault == 'short_header':
                 body = body[:-1]
                 fields['Content-Length'] = len(body)
+            if fault in ('partial_timeout','partial_changed','partial_wrong_offset') and len(body)>512:
+                body=body[:512]
+                if fault=='partial_changed':
+                    body=bytes([body[0]^1])+body[1:]
+                if fault=='partial_wrong_offset':
+                    fields['X-AIEdge-Offset']=str(begin+1)
+                advance(1)
+                return Reply(body, fields, truncated=True)
             if fault in fields:
                 fields[fault] = 'wrong'
             return Reply(body, fields)
 
         with patch.object(self.camera.opener, 'open', side_effect=open_request), patch.object(compact,'time',clock):
-            return self.worker.collect(clock.monotonic())
+            return self.worker.collect(clock.monotonic(),interval=interval)
 
     def test_recovers_same_exposure_and_original_anchor(self):
         self.assertTrue(self.run_capture())
@@ -123,9 +145,48 @@ class ResumeTests(unittest.TestCase):
                 self.assertEqual(methods,['POST','GET'])
                 reason={'absent':'http_404','wrong_bytes':'digest_mismatch'}.get(fault,'invalid_response')
             self.assertEqual(methods.count('POST'),1)
-            offset=len(self.data) if fault=='wrong_bytes' else len(self.data)-526
+            offset={'wrong_bytes':len(self.data),'short':len(self.data)-1}.get(fault,len(self.data)-526)
             self.assertEqual(caught.exception.replay,(reason,offset,methods.count('GET')))
             self.assertEqual(self.store.status()['captures'], 0)
+
+    def test_interrupted_range_resumes_at_the_first_missing_byte(self):
+        self.assertTrue(self.run_capture(missing=2500,fault='partial_timeout'))
+        begin=len(self.data)-2500
+        self.assertEqual([int(o) for m,_,o in self.calls if m=='GET'],list(range(begin,len(self.data),512)))
+        self.assertEqual(sum(m=='POST' for m,_,_ in self.calls),1)
+        with self.store.connect() as db:
+            self.assertEqual(db.execute('SELECT packet FROM compact_exposures').fetchall(),[(self.data,)])
+        self.assertLessEqual(self.clock,1000+compact.COMPACT_CYCLE_SECONDS)
+
+    def test_incomplete_part_identity_and_assembled_digest_are_enforced(self):
+        for fault,reason in [('partial_changed','digest_mismatch'),('partial_wrong_offset','invalid_response')]:
+            with self.subTest(fault=fault), self.assertRaises(BodyTimeout) as caught:
+                self.run_capture(missing=2500,fault=fault)
+            self.assertEqual(caught.exception.replay[0],reason)
+            self.assertEqual(self.store.status()['captures'], 0)
+
+    def test_slow_post_headers_inform_replay_budget_for_each_offset(self):
+        self.assertTrue(self.run_capture(missing=2500,fault='slow_headers'))
+        offsets=[int(o) for m,_,o in self.calls if m=='GET']
+        self.assertEqual(offsets,[len(self.data)-2500,len(self.data)-2500+compact.REPLAY_CHUNK])
+        self.assertLessEqual(self.clock,1000+compact.COMPACT_CYCLE_SECONDS)
+
+    def test_slow_exchange_gives_the_next_ready_response_an_uninterrupted_window(self):
+        import threading
+        from camera_status import ReadinessTransportError
+        from test_camera_status import READY
+        self.camera.fast_readiness=True
+        self.assertTrue(self.run_capture(missing=0,fault='slow_headers',interval=10))
+        budgets=[]
+        def status(camera,header_deadline,absolute):
+            available=header_deadline-self.clock
+            budgets.append(available)
+            self.clock+=min(7,available)
+            if available<7:raise ReadinessTransportError('waiting_for_headers',TimeoutError())
+            return READY
+        with patch('time.monotonic',side_effect=lambda:self.clock), patch('camera_status._get_status',side_effect=status):
+            self.assertEqual(self.camera.scheduled_readiness(threading.Event()),READY)
+        self.assertEqual(budgets,[10])
 
     def test_transient_failure_repeats_only_unverified_chunk(self):
         self.assertTrue(self.run_capture(missing=2500,fault='second_chunk_once'))
@@ -134,3 +195,67 @@ class ResumeTests(unittest.TestCase):
         self.assertEqual(offsets,[prefix,prefix+compact.REPLAY_CHUNK,prefix+compact.REPLAY_CHUNK])
         self.assertEqual(self.worker.timing['compact_bytes_recovered'],2500)
         self.assertEqual(self.store.status()['captures'],1)
+
+    def test_preheader_timeout_matches_only_one_proven_original_inside_its_request(self):
+        from capture import Collector
+        import capture_recovery as recovery
+        from test_capture_continuation import Camera,configure
+        fake=Camera([])
+        fake.origin=self.camera.origin
+        collector=configure(Collector(self.store,fake,10))
+        clock='a'*32
+        exposures=[]
+        def acquire():
+            stamp=datetime.now(timezone.utc)
+            tick=int(stamp.timestamp()*1_000_000)
+            exposures.append((stamp,tick))
+            if len(exposures)==2:raise recovery.RequestTimeout()
+            return self.image,{'X-AIEdge-Frame-Id':f'{clock}-{tick:x}','X-AIEdge-SHA256':compact.digest(self.image),
+                               'X-AIEdge-Clock-Id':clock,'X-AIEdge-Capture-Monotonic-Us':str(tick),
+                               'X-AIEdge-Captured-At':stamp.isoformat()}
+        with patch.object(fake,'capture',side_effect=acquire):
+            collector.once()
+            collector.once()
+            attempt=collector.transfer_attempt
+            collector.once()
+            collector.once()
+        self.assertEqual(len(exposures),3)
+        def save_original(seq,tick,stamp):
+            packet,jpeg=fixtures.packet(tick=tick)
+            n=struct.unpack('>I',packet[:4])[0]
+            meta=json.loads(packet[4:4+n])
+            meta['captured_at']=stamp.isoformat()
+            header=json.dumps(meta,separators=(',',':')).encode()
+            packet=struct.pack('>I',len(header))+header+packet[4+n:]
+            proof=compact.digest(packet)
+            with self.store.connect() as db:
+                db.execute('INSERT INTO original_proofs VALUES(?,?,?)',(fake.origin,seq,packet))
+            self.assertTrue(self.worker._receipt((seq,compact.digest(jpeg),len(jpeg),jpeg,meta['frame_id'],proof),time.monotonic()+5))
+        def record():
+            with self.store.connect() as db:return recovery.continuation_record(db,attempt)
+        self.assertNotIn('recovered_original',record())
+        at,tick=exposures[1]
+        save_original(6655,tick,at)
+        linked=record()
+        self.assertEqual(linked['recovered_original']['sequence'],6655)
+        self.assertEqual(linked['recovered_original']['captured_at'],at.isoformat())
+        self.assertTrue(linked['unknown_outcome_preserved'])
+        self.assertIsNone(linked['gap_delta'])
+        page=self.store.history()['items']
+        self.assertEqual(len(page),2)
+        self.assertEqual(page[-1]['recovered_originals_after'],[dict(attempt_id=attempt,**linked['recovered_original'])])
+        with self.store.connect() as db:
+            self.assertEqual(db.execute('SELECT outcome,event_id FROM continuous_capture_outcomes WHERE attempt_id=?',(attempt,)).fetchone(),('unknown',None))
+            # Retention or damaged proof cannot create an association.
+            db.execute('SAVEPOINT badproof')
+            db.execute("UPDATE original_proofs SET packet=x'00' WHERE seq=6655")
+            self.assertIsNone(compact.recovered_request_original(db,attempt))
+            db.execute('ROLLBACK TO badproof')
+            # A conflicting clock projection must veto the match.
+            db.execute('SAVEPOINT clock_change')
+            db.execute("UPDATE frames SET captured_at='2020-01-01T00:00:00+00:00' WHERE frame_id=?",(page[0]['frame_id'],))
+            self.assertIsNone(compact.recovered_request_original(db,attempt))
+            db.execute('ROLLBACK TO clock_change')
+        save_original(6656,tick+1,at)
+        self.assertNotIn('recovered_original',record())
+        self.assertNotIn('recovered_originals_after',self.store.history()['items'][-1])

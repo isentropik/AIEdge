@@ -474,9 +474,14 @@ def continuation_record(db,ident):
     accepted=accepted_continuations(db)
     if ident not in accepted:return {'state':'not_accepted','attempt_id':ident}
     binding,review,ready,approval,at=db.execute('SELECT binding_sha256,review_json,readiness_json,approval_reference,accepted_at FROM (SELECT * FROM capture_continuations UNION ALL SELECT * FROM storage_continuations) WHERE attempt_id=?',(ident,)).fetchone()
-    return {'state':'gap_accepted','attempt_id':ident,'binding_sha256':binding,
+    result={'state':'gap_accepted','attempt_id':ident,'binding_sha256':binding,
             'review_sha256':json.loads(review)['review_sha256'],'approval_reference':approval,
             'accepted_at':at,'unknown_outcome_preserved':True,'gap_delta':None}
+    if approval in (REQUEST_POLICY,TRANSFER_POLICY):
+        from compact_capture import recovered_request_original
+        original=recovered_request_original(db,ident)
+        if original:result['recovered_original']=original
+    return result
 
 
 def continuation_review(db,first,context):

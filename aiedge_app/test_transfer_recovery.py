@@ -197,6 +197,45 @@ class TransferRecoveryTests(unittest.TestCase):
         self.failed()
         with patch.object(self.camera,'readiness',side_effect=ValueError('camera_authentication_failed')):self.worker.once()
         self.assertTrue(self.worker.stop.is_set());self.assertEqual(self.rows('capture_continuations'),[])
+
+    def test_lost_recovery_headers_can_recheck_within_the_existing_backoff(self):
+        self.failed()
+        self.worker.interval=10
+        clock=[100.]
+        deadlines=[]
+        def probe(deadline=None):
+            deadlines.append(deadline)
+            clock[0]+=7 if deadline else 10
+            if deadline is None:raise ReadinessTransportError('waiting_for_headers',TimeoutError())
+            return self.camera.ready
+        with patch('capture.time.monotonic',side_effect=lambda:clock[0]),patch.object(self.camera,'readiness',side_effect=probe):
+            self.worker.once()
+        self.assertEqual(deadlines,[None,120])
+        self.assertEqual(clock[0],117)
+        self.assertEqual(self.camera.calls,2)
+        self.assertEqual(len(self.rows('failures')),1)
+        self.assertEqual(len(self.rows('capture_continuations')),1)
+        self.assertEqual(self.rows('continuous_capture_outcomes')[-1][1],'unknown')
+        self.worker.once()
+        self.assertEqual(self.camera.calls,3)
+
+    def test_silent_recovery_keeps_gap_and_charges_wait_only_once(self):
+        self.failed()
+        self.worker.interval=10
+        clock=[100.]
+        def silent(deadline=None):
+            clock[0]+=10
+            raise ReadinessTransportError('waiting_for_headers',TimeoutError())
+        with patch('capture.time.monotonic',side_effect=lambda:clock[0]),patch.object(self.camera,'readiness',side_effect=silent) as probe:
+            self.worker.once()
+            self.assertEqual(probe.call_count,2)
+            self.assertEqual(self.worker.transfer_not_before,120)
+            self.worker.once()
+            self.assertEqual(probe.call_count,3)
+        self.assertIsNotNone(self.worker.transfer_attempt)
+        self.assertEqual(self.camera.calls,2)
+        self.assertEqual(self.rows('capture_continuations'),[])
+        self.assertEqual(len(self.rows('failures')),3)
     def test_nonready_device_holds(self):
         self.failed();self.camera.ready['state']='settings_unavailable';self.worker.once()
         self.assertTrue(self.worker.stop.is_set());self.assertEqual(self.camera.calls,2)

@@ -1,3 +1,9 @@
+## 0.2.0-dev163
+
+* Resume an interrupted compact-photo download at the first missing byte. Use measured response time to budget retries within the existing 30-second deadline. Verify the complete packet before saving the photo.
+* After a slow transfer, allow the next camera status response its full ten-second window. During transfer recovery, use the first retry delay for one passive status recheck if the connection times out waiting for headers.
+* Include a later verified original in the capture-history API and the failed request's recovery record when the camera clock and timestamps identify one exposure. Preserve the original failure and unknown usage.
+
 ## 0.2.0-dev162
 
 * Recover the absolute gas meter after a capture gap when both register pointers can be read against their printed graduations. Preserve the failed exposures and their unknown usage.

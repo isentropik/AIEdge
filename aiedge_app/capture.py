@@ -193,16 +193,27 @@ class Store:
                 FROM capture_events e JOIN frames f ON f.camera=e.camera AND f.frame_id=e.frame_id
                 """+condition+" ORDER BY e.event_id DESC LIMIT ?",parameters).fetchall()
             compact={}
+            recovered={}
             if rows and db.execute("SELECT 1 FROM sqlite_master WHERE name='compact_exposures'").fetchone():
                 ids=[row[0] for row in rows[:limit]]
                 compact=dict(db.execute('SELECT event_id,anchor FROM compact_exposures WHERE event_id IN ('+
                                         ','.join('?' for _ in ids)+')',ids))
+                for after, in db.execute("SELECT DISTINCT after_event_id FROM capture_failure_boundaries WHERE after_event_id BETWEEN ? AND ? "
+                                         "AND error IN ('camera_timeout','camera_connection_reset')",(ids[-1],ids[0])):
+                    from compact_capture import original_brackets,recovered_request_original
+                    brackets=original_brackets(db,after)
+                    if len(brackets)!=2:continue
+                    for attempt, in db.execute('SELECT attempt_id FROM continuous_capture_attempts WHERE rowid>? AND rowid<? AND after_event_id=?',
+                                               (brackets[0][4],brackets[1][4],after)):
+                        original=recovered_request_original(db,attempt)
+                        if original:recovered.setdefault(after,[]).append(dict(attempt_id=attempt,**original))
         more=len(rows)>limit;rows=rows[:limit]
         names=('event_id','captured_at','received_at','sha256','bytes','frame_id','duplicate_image','image_expired')
         items=[dict(zip(names,row)) for row in rows]
         for item in items:
             item['duplicate_image']=bool(item['duplicate_image']);item['training_allowed']=False
             eid=item['event_id']
+            if eid in recovered:item['recovered_originals_after']=recovered[eid]
             if eid in compact and not item['image_expired'] and not (self.root/'images'/(item['sha256']+'.jpg')).is_file():
                 item['compact_preview']='anchor_pending' if compact[eid] else 'fine_dial'
         return {'items':items,'next_before':rows[-1][0] if more else None}
@@ -699,14 +710,31 @@ class Collector:
         with self.store.lock,self.store.connect() as db:
             db.execute('BEGIN')
             review=recovery.transfer_review(db,self.recovery_floor,context,self.transfer_attempt)
+        retry_started=None
         try:
             with self.store.performance.measure('camera_readiness'):
-                ready=validate(self.camera.readiness())
+                try:
+                    ready=validate(self.camera.readiness())
+                except ReadinessTransportError as first:
+                    if (first.stage!='waiting_for_headers' or not first.header_timeout or
+                            self.readiness_failures or self.shutdown.is_set()):
+                        raise
+                    # This recovery cycle owns no capture POST. Spend the
+                    # upcoming idle interval on one fresh passive status GET.
+                    from lifecycle import lifecycle_event
+                    try:
+                        lifecycle_event('recovery_readiness_retry',stage=first.stage,cause=first.cause)
+                    except OSError:
+                        pass  # A closed journal cannot change the capture decision.
+                    retry_started=time.monotonic()
+                    ready=validate(self.camera.readiness(deadline=retry_started+self.interval))
         except ReadinessTransportError:
             self.store.fail('camera_connection_failed')
             self.readiness_failures+=1
             self.readiness_retry_delay=min(60,6*2**min(self.readiness_failures-1,4))
-            self.transfer_not_before=time.monotonic()+max(self.interval,self.readiness_retry_delay)
+            # The retry already occupied this portion of the normal backoff.
+            wait_from=retry_started if retry_started is not None else time.monotonic()
+            self.transfer_not_before=wait_from+max(self.interval,self.readiness_retry_delay)
             self.camera_state={'state':'unavailable','checked_at':now()}
             return
         self.camera_state=dict(ready,checked_at=now())
