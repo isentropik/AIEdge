@@ -581,6 +581,8 @@ class CompactCapture:
         cause=error.reason if isinstance(error,urllib.error.URLError) and isinstance(error.reason,Exception) else error
         issue=dict(at=now(),worker=worker,error=type(error).__name__,cause=type(cause).__name__,
                    **getattr(error,'original_request',{'operation':'local'}))
+        if getattr(cause,'sqlite_errorname',None):
+            issue['sqlite_errorname']=cause.sqlite_errorname
         self.download_issue=issue
         self._log_original('original_download_failure',**issue)
 

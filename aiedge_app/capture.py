@@ -409,6 +409,7 @@ class Collector:
         self.control_lock=threading.RLock();self.shutdown=threading.Event();self.continuation_context=None
         if type(recovery_floor) is not int or recovery_floor<1:raise ValueError('invalid_recovery_floor')
         self.recovery_floor=recovery_floor;self.recovery_state='ready'
+        self.admission_retry=False
         self.readiness_failures=0;self.readiness_retry_delay=0
         self.transfer_attempt=None;self.transfer_failures=0;self.transfer_not_before=0
         self.storage_attempt=None;self.storage_wait=False
@@ -552,16 +553,20 @@ class Collector:
         import capture_recovery
         from camera_status import ReadinessTransportError
         attempt=None;retry_readiness=False;busy_probe=False;self.last_cycle_attempt=None;context=None
+        phase='storage_check'
         try:
             self.store.require_space()
             if self.storage_attempt:
+                phase='storage_recovery'
                 self._recover_storage()
                 return
             self.storage_wait=False
             if self.transfer_attempt:
+                phase='transfer_recovery'
                 self._recover_transfer()
                 return
             # Only an actual ready response can admit the capture request.
+            phase='camera_readiness'
             self.camera_state={'state':'checking','checked_at':now()}
             ready_started=time.monotonic()
             try:
@@ -587,10 +592,13 @@ class Collector:
                 raise ValueError(code)
             request_started=self.store.performance.clock()
             if self.shutdown.is_set():return
+            phase='capture_context'
             context_started=time.monotonic()
             if self.continuation_context is not None:context=self.continuation_context()
             self.cycle_phases['capture_context_s']=round(time.monotonic()-context_started,3)
+            phase='capture_admission'
             attempt,after=capture_recovery.begin(self.store,self.recovery_floor,self.cycle_phases)
+            phase='capture_and_store'
             self.last_cycle_attempt=attempt
             self.store.active_capture_attempt=attempt
             compact=getattr(self,'compact',None)
@@ -603,6 +611,7 @@ class Collector:
                 blob,headers=self.camera.capture()
                 added=self.store.add(self.camera.origin,blob,headers,request_started=request_started)
             if not added:raise ValueError('capture_duplicate_response')
+            phase='capture_completion'
             stored=time.monotonic()
             event,_=self.store.publication_frame()
             located=time.monotonic()
@@ -610,6 +619,7 @@ class Collector:
             capture_recovery.finish(self.store,attempt,'committed',event)
             self.cycle_phases.update(publication_lookup_s=round(located-stored,3),outcome_commit_s=round(time.monotonic()-located,3))
             self.last_error=None
+            self.admission_retry=False
             self.recovery_state='ready'
             self.readiness_failures=0;self.readiness_retry_delay=0
             self.transfer_failures=0
@@ -622,6 +632,13 @@ class Collector:
                 self.readiness_retry_delay=max(30,self.interval)
                 return
             self.last_error={'at':now(),'error':str(e) if isinstance(e,ValueError) else type(e).__name__}
+            if isinstance(e,sqlite3.Error):
+                self.last_error.update(phase=phase,sqlite_errorname=getattr(e,'sqlite_errorname',None))
+                from lifecycle import lifecycle_event
+                try:
+                    lifecycle_event('capture_database_failure',attempt_id=attempt,**self.last_error)
+                except OSError:
+                    pass
             rejected=attempt is not None and isinstance(e,capture_recovery.FreshnessRejected)
             outcome='rejected' if rejected else 'unknown'
             try:
@@ -660,7 +677,17 @@ class Collector:
                         self.recovery_state='waiting_for_storage'
                         return
                 except (OSError,sqlite3.Error,ValueError):pass
-            if busy_probe and reason is None:
+            # No photo request can precede begin() returning. A fresh failure
+            # row and a complete ledger check must both succeed; an ambiguous
+            # committed intent, a second failure, or a storage fault holds.
+            transient=((getattr(e,'sqlite_errorcode',0) or 0)&255) in (sqlite3.SQLITE_BUSY,sqlite3.SQLITE_LOCKED,sqlite3.SQLITE_INTERRUPT)
+            if (phase in ('capture_context','capture_admission') and isinstance(e,sqlite3.OperationalError)
+                    and transient and attempt is None and reason is None and not self.admission_retry):
+                self.admission_retry=True
+                self.last_error['error']='capture_database_retry'
+                self.readiness_retry_delay=max(self.interval,10)
+                self.recovery_state='waiting_for_next_slot'
+            elif busy_probe and reason is None:
                 # A known busy period includes a brief loss of contact during reboot.
                 self.readiness_failures=0
                 self.readiness_retry_delay=0

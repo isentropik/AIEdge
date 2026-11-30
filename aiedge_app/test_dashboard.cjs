@@ -197,6 +197,21 @@ test('deferred scroll reset cannot jump a later page when an older route finishe
  await tick();app.location.hash='#setup/image';app.listeners.hashchange();app.location.hash='#settings';app.listeners.hashchange();
  callbacks.shift()();assert.equal(scrolls.length,0);callbacks.shift()();assert.deepEqual(scrolls,[[0,0]]);
 });
+test('a database retry, a held collector and a recovered collector show distinct notices',async()=>{
+ let error='capture_database_retry';
+ const app=fixture(async url=>{
+   if(url==='api/overview')return response({mqtt:{state:'connected',overview_meter:'gas'},capture_error:error});
+   if(url==='api/status')return response({...state,last_error:error?{error}:null});
+   return response(page);
+ },false,{AIEdgeIntegration:{render(){}}});
+ await tick();
+ assert.match(app.get('error').textContent,/next scheduled slot/);
+ error='OperationalError';app.get('refresh').onclick();await tick();
+ assert.match(app.get('error').textContent,/paused after a local database error/);
+ error=null;app.get('refresh').onclick();await tick();
+ assert.equal(app.get('error').hidden,true);
+});
+
 test('a transfer context hold explains the gap and clears after capture resumes',async()=>{
  let held=true,statusCalls=0;
  const current=()=>({...state,last_error:held?{error:'transfer_context_changed'}:null});

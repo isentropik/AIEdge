@@ -194,6 +194,70 @@ class RecoveryTests(unittest.TestCase):
         c=FakeCamera([True]);worker=Collector(self.store,c,6)
         with patch('capture_recovery.begin',side_effect=OSError('disk full')):worker.once()
         self.assertEqual(c.calls,0);self.assertTrue(worker.stop.is_set())
+    def test_transient_admission_lock_retries_once_only_after_recording_gap(self):
+        import sqlite3
+        from threading import Event, Thread
+        from contextlib import contextmanager
+        from unittest.mock import patch
+        camera=FakeCamera([True,True])
+        collector=Collector(self.store,camera,10)
+        collector.once()
+        # Contend on the actual capture database. Release the competing writer
+        # after SQLite reports BUSY but before the collector records the gap.
+        ready=Event();release=Event()
+        def block():
+            with self.store.connect() as db:
+                db.execute('BEGIN IMMEDIATE');ready.set();release.wait(5)
+        thread=Thread(target=block)
+        thread.start()
+        self.assertTrue(ready.wait(5))
+        connect=self.store.connect
+        @contextmanager
+        def short_wait():
+            try:
+                with connect() as db:
+                    db.execute('PRAGMA busy_timeout=5')
+                    yield db
+            except sqlite3.OperationalError:
+                release.set();thread.join(5)
+                raise
+        try:
+            with patch.object(self.store,'connect',short_wait):
+                collector.once()
+        finally:
+            release.set();thread.join(5)
+        self.assertEqual(collector.last_error['sqlite_errorname'],'SQLITE_BUSY')
+        self.assertEqual(collector.last_error['phase'],'capture_admission')
+        self.assertEqual((camera.calls,collector.recovery_status()['state']),(1,'waiting_for_next_slot'))
+        boundary=self.rows('capture_failure_boundaries')
+        self.assertEqual([r[1:] for r in boundary],[(1,'OperationalError','unknown')])
+        collector.once()
+        self.assertEqual((camera.calls,collector.recovery_status()['state']),(2,'ready'))
+        self.assertEqual(self.rows('capture_failure_boundaries'),boundary)
+        self.assertEqual(len(self.rows('continuous_capture_attempts')),2)
+
+    def test_database_conflict_cannot_repeat_an_ambiguous_photo(self):
+        import sqlite3
+        for case in ('pending','after_request','boundary_write','second_failure','io_error'):
+            with self.subTest(case=case),tempfile.TemporaryDirectory() as directory:
+                store=Store(directory);camera=FakeCamera([True,True])
+                collector=Collector(store,camera,10)
+                error=sqlite3.OperationalError()
+                error.sqlite_errorcode=sqlite3.SQLITE_IOERR if case=='io_error' else sqlite3.SQLITE_BUSY
+                if case=='pending':recovery.begin(store,1)
+                if case=='after_request':
+                    camera.results=iter([error])
+                    collector.once()
+                else:
+                    with patch('capture_recovery.begin',side_effect=error):
+                        if case=='boundary_write':
+                            with patch.object(store,'fail',side_effect=error):collector.once()
+                        else:
+                            collector.once()
+                            if case=='second_failure':collector.once()
+                self.assertTrue(collector.stop.is_set())
+                collector.once()
+                self.assertEqual(camera.calls,int(case=='after_request'))
     def test_outcome_commit_failure_after_saved_photo_holds_and_preserves_photo(self):
         c=FakeCamera([True,True]);worker=Collector(self.store,c,6)
         with patch('capture_recovery.finish',side_effect=OSError('disk full')):worker.once()
