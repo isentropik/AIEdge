@@ -1,3 +1,7 @@
+## 0.2.0-dev168
+
+- Show the prior day's capture-gap markers after midnight by looking them up with the sourced meter photo when the opening balance has no photo ID.
+
 ## 0.2.0-dev167
 
 - Reconcile chart levels and rate ranges using saved dial measurements across time scales.

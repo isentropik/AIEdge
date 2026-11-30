@@ -55,6 +55,27 @@ class ChartHoursTests(unittest.TestCase):
         self.assertEqual(summary(proof,gaps=[[1000,2000]])['bounds'],[0,4.38])
         self.assertEqual(summary(proof,cuts=[2000])['bounds'],[.28,4.38])
 
+    def test_midnight_balance_uses_sourced_register_for_capture_gaps(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        self.hour = datetime(2026,11,30,0,tzinfo=timezone.utc)
+        rows = self.rows([(-60,100),(60,101)])
+        absolute = rows[-1][1]['attributes']
+        opening = dict(day='2026-11-30',method='calendar_day_opening',status='opening_balance')
+        start = millis(rows[0][0])
+        end = millis(rows[-1][0])
+        def flow(first,stamp,source,document,rate):
+            if source == absolute:
+                return [dict(start=start,end=end)]
+            return []
+        ledger = SimpleNamespace(snapshot=lambda *args:{},gap_flow=Mock(side_effect=flow))
+        def fetch(entity,first,last):
+            return [[row for at,row in rows if entity==self.meter and first<=at<last]]
+        chart = ChartHours(self.meter,self.daily,fetch,ledger=ledger)
+        result = chart.snapshot(end,'UTC',dict(absolute_nominal=absolute,daily_nominal=opening),profile=True)
+        self.assertEqual(ledger.gap_flow.call_args.args[2],absolute)
+        self.assertIn([start,end],result['registerProfile']['unknownGaps'])
+
     def test_replay_uses_anchor_on_last_accepted_exposure_in_selected_window(self):
         from types import SimpleNamespace
         from unittest.mock import Mock

@@ -660,7 +660,9 @@ class ChartHours:
             result['rateIntervals']=[[q['start'],t,q['optical_rate']] for t,q in optical.items() if 'optical_rate' in q]
         if profile:
             from register_chart import register_profile
-            gap_source=head if historical else tracked
+            # The midnight opening is an accounting value without a source photo.
+            # Use the sourced chart head to find ledger boundaries in that case.
+            gap_source=head if historical or not tracked.get('event_id') else tracked
             photos = self.ledger.gap_registers(outages, gap_source, document) if self.ledger and document else {}
             # Recover sub-hour optical anchors only where the absolute series
             # cannot resolve an hour. All zooms consume these same anchors.
