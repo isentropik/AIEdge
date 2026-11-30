@@ -2,7 +2,7 @@
 from datetime import datetime
 from capture_clock import interval
 from dial_travel import phases
-from optical_rate import solve
+from optical_rate import interrupted_volume, solve
 
 GUARD_MS = 120000
 PAGE = 64
@@ -35,23 +35,27 @@ class ChartRatePhotos:
             samples.update((k,v) for k,v in page.items() if first<=k<=last)
         return samples
 
-    def get(self,db,document,source,allowance,start,end,first,last,head,register=None):
+    def get(self,db,document,source,allowance,start,end,first,last,head,register=None,*,interior=False):
         # Adjacent guards constrain the register at a tick when the nearest
         # exposure preceded or followed it. Never step across a failed transfer.
         left=max(1,first-16)
         right=min(head,last+16)
         cuts={r[0]+1 for r in db.execute('SELECT after_event_id FROM capture_failure_boundaries '
                                          'WHERE after_event_id BETWEEN ? AND ?',(left-1,right-1))}
-        cuts.update(r[0] for r in db.execute('SELECT first_event FROM consumption_segment_links '
-                                             'WHERE first_event BETWEEN ? AND ?',(left,right)))
-        key=(source['camera'],source['format_id'],allowance,start,end,first,last,right,tuple(sorted(cuts)),register)
+        links={r[0] for r in db.execute('SELECT first_event FROM consumption_segment_links '
+                                       'WHERE first_event BETWEEN ? AND ?',(left,right))}
+        if any(first<e<=last for e in links):
+            return None
+        cuts.update(links)
+        key=(source['camera'],source['format_id'],allowance,start,end,first,last,right,tuple(sorted(cuts)),register,interior)
         if key in self.results:
             return self.results[key]
-        if any(first<c<=last for c in cuts):
+        breaks=sorted(c for c in cuts if first<c<=last)
+        if (interior and (len(breaks)!=1 or register is None)) or (breaks and not interior):
             return None
         samples=self.read(db,document,source,left,right,head)
         def linked(e):
-            if e in cuts or e-1 not in samples or e not in samples:
+            if (e in cuts and e not in breaks) or e-1 not in samples or e not in samples:
                 return False
             a,b=samples[e-1][0],samples[e][0]
             return (a['context_id']==b['context_id'] and interval(a,b)['state']=='continuous'
@@ -64,7 +68,11 @@ class ChartRatePhotos:
         while after<right and linked(after+1) and samples[after+1][1][0]<=end+GUARD_MS:
             after+=1
         rows=[samples[e][1] for e in range(before,after+1)]
-        result=solve(rows,start,end,document['maximum_rate_per_second'],5,1000,allowance,register)
+        if interior:
+            split=breaks[0]-before
+            result=interrupted_volume(rows[:split],rows[split:],start,end,document['maximum_rate_per_second'],5,1000,allowance,register)
+        else:
+            result=solve(rows,start,end,document['maximum_rate_per_second'],5,1000,allowance,register)
         if result is not None:
             if len(self.results)>=256:
                 self.results.pop(next(iter(self.results)))

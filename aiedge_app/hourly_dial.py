@@ -119,6 +119,32 @@ class LedgerHours:
         from chart_gap_flow import photo_gaps
         return photo_gaps(self.store,start,stamp,state,document,rate,self.gap_originals)
 
+    def live_tail(self,start,end,state,document,policy):
+        """Read at most the unfinished ten-minute interval for this exact publication."""
+        from chart_rate_photos import comparison_allowance
+        if not state or not document or not 0<end-start<=600000:
+            return None
+        stamp=state['measured_at']
+        if millis(datetime.fromisoformat(stamp))!=end:
+            return None
+        fmt=validate(document)[1]
+        allowance=comparison_allowance(document,fmt,policy)
+        if allowance is None:
+            return None
+        last=state['event_id']
+        with self.lock,self.store.connect() as db:
+            row=db.execute('SELECT e.camera FROM capture_events e JOIN frames f USING(camera,frame_id) '
+                           'WHERE event_id=? AND f.sha256=? AND f.captured_at=?',
+                           (last,state['source_sha256'],stamp)).fetchone()
+            if not row:
+                return None
+            source=dict(camera=row[0],format_id=fmt)
+            for first,ts in db.execute('SELECT event_id,captured_at FROM capture_events JOIN frames USING(camera,frame_id) '
+                    'WHERE camera=? AND event_id<=? ORDER BY event_id DESC',(row[0],last)):
+                if datetime.fromisoformat(ts).timestamp()*1000<=start:
+                    return self.rate_photos.get(db,document,source,allowance,start,end,first,last,last)
+        return None
+
     def gap_registers(self, gaps, state, document):
         """Read saved full-dial observations at the edges of substantial outages."""
         import json
@@ -383,6 +409,17 @@ class LedgerHours:
                     if pair:
                         result[ticks[i+1]]=dict(pair,start=ticks[i],end=ticks[i+1])
                 leg=result.get(ticks[i+1])
+                if allowance is not None and published and any(l<ticks[i+1] and ticks[i]<r for l,r in gaps):
+                    a,b=published.get(ticks[i]),published.get(ticks[i+1])
+                    if (a and b and a[1] and b[1] and a[2]==b[2] and a[2][1]=='photo_anchored_fine_dial'
+                            and a[0]<=b[0]):
+                        delta=float(b[0]-a[0])
+                        bounds=(max(0.,float(b[1][0]-a[1][1])),float(b[1][1]-a[1][0]))
+                        proof=self.rate_photos.get(db,document,source,allowance,ticks[i],ticks[i+1],
+                            first,last,state['event_id'],(delta,*bounds),interior=True)
+                        if proof:
+                            result[ticks[i+1]]=dict(leg or dict(start=ticks[i],end=ticks[i+1],basis='register',
+                                use=delta,bounds=list(bounds),supported_spans=[]),optical_rate=proof)
                 if allowance is not None and leg and not any(l<ticks[i+1] and ticks[i]<r for l,r in gaps):
                     rate_evidence=self.rate_photos.get(db,document,source,allowance,ticks[i],ticks[i+1],
                                                        first,last,state['event_id'])

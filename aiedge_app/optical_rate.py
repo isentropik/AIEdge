@@ -203,3 +203,51 @@ def solve(samples, start, end, rate, turn, slow_turn, allowance, register=None):
         if lo-EPS<=estimate<=hi+EPS and hi-lo<turn:
             return dict(use=max(lo,min(hi,estimate)),bands=[[lo,hi]])
     return unknown
+
+
+def interrupted_volume(before, after, start, end, rate, turn, slow_turn, allowance, register):
+    """Bound an interior outage with slower-dial photos, keeping both measured flanks."""
+    left,right=before[-1],after[0]
+    if not start<left[0]<right[0]<end:
+        return None
+    sides=[solve(before,start,left[0],rate,turn,slow_turn,allowance),
+           solve(after,right[0],end,rate,turn,slow_turn,allowance)]
+    if any(not q or q.get('use') is None or len(q['bands'])!=1 for q in sides):
+        return None
+    # Any slower-dial pair enclosing the outage also bounds movement inside
+    # it. Ignore pairs outside the calibrated travel, time or winding domain.
+    capacity=rate*(right[1]-left[1])
+    upper=capacity
+    def minimum_travel(a,b):
+        # Remove movement that had to occur outside the outage. A phase
+        # overlap admits zero, including when the pointer crosses its zero.
+        lo,hi=b[2]-a[3],b[3]-a[2]
+        return max(0.,lo+ceil(-hi/turn)*turn)
+    for a in before:
+        if a[4] is None:
+            continue
+        for b in after:
+            if b[4] is None:
+                continue
+            elapsed=b[1]-a[1]
+            delta=b[4]-a[4]
+            if 0<elapsed<=3600 and abs(delta)<=27 and rate*elapsed+27+allowance<slow_turn:
+                upper=min(upper,delta+allowance-minimum_travel(a,left)-minimum_travel(right,b))
+    if upper>=capacity or upper<0:
+        return None
+    # Keep every fine-dial winding the independent upper bound admits. The
+    # register picks the dot only if its volume is inside a surviving band.
+    phase_lo,phase_hi=right[2]-left[3],right[3]-left[2]
+    low_flanks=sum(q['bands'][0][0] for q in sides)
+    high_flanks=sum(q['bands'][0][1] for q in sides)
+    use,outer_lo,outer_hi=register
+    bounds=[]
+    for k in range(ceil(-phase_hi/turn),floor((upper-phase_lo)/turn)+1):
+        lo=max(outer_lo,low_flanks+max(0.,phase_lo+k*turn))
+        hi=min(outer_hi,high_flanks+min(upper,phase_hi+k*turn))
+        if lo<=hi:
+            bounds.append((lo,hi))
+    if any(lo<=use<=hi for lo,hi in bounds):
+        return dict(use=use,bands=[[bounds[0][0],bounds[-1][1]]],basis='register',
+                    interiorGap=[int(left[0]),int(right[0])])
+    return None

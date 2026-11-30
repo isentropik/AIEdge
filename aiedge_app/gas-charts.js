@@ -726,7 +726,7 @@ function rememberWindow(current,scale,start,end){
       photoConflicts:(profile.photoConflicts??[]).filter(q=>start<=q.time&&q.time<=end),
       rateIntervals:(profile.rateIntervals??[]).filter(r=>from<=r[0]&&r[1]<=end),
       estimatedChangeBounds:(profile.estimatedChangeBounds??[]).filter(r=>from<=r[1]&&r[1]<=end),
-      reconciled:profile.reconciled,ceiling:profile.ceiling,provisionalFrom:profile.provisionalFrom,
+      reconciled:profile.reconciled,ceiling:profile.ceiling,provisionalFrom:profile.provisionalFrom,intervalEvidence:profile.intervalEvidence,
       fineBounds:profile.fineBounds.filter(overlaps),
       changeBounds:(profile.changeBounds??[]).filter(r=>from<=r[1]&&r[1]<=end)}};
   try{sessionStorage.setItem(savedKey(scale),JSON.stringify(saved));}catch{}
@@ -859,6 +859,17 @@ function constrainIntervalTotals(links){
     const [a,b,lo,hi]=links[i];
     if(b[2]!=null&&b[3]!=null)constrainTotal(a,b[2]-hi,b[3]-lo);
   }
+}
+function partialVolume(rates,from,to,register){
+  let volume=0,low=0,high=0;
+  for(let a=from;a<to;){
+    const b=Math.min(to,a+600000),proof=rates.get(a+'/'+b);
+    if(!proof||proof.bands?.length!==1||!Number.isFinite(proof.use))return null;
+    const [lo,hi]=proof.bands[0];
+    if(!Number.isFinite(lo)||!Number.isFinite(hi)||lo<0||lo>proof.use||proof.use>hi)return null;
+    volume+=proof.use;low+=lo;high+=hi;a=b;
+  }
+  return {use:low<=register&&register<=high?register:volume,bands:[[low,high]],basis:'partial_dial'};
 }
 function registerSummary(hourly,start,end,minutes,view,rateDetail=null){
   const {data,zone}=hourly, profile=data.registerProfile;
@@ -1012,7 +1023,10 @@ function registerSummary(hourly,start,end,minutes,view,rateDetail=null){
   for(const [i,t] of edges.entries()){
     const from=i?edges[i-1]:completedTick(t-1,zone,minutes);
     if(from>=t)continue;
-    const proof=opticalRates.get(from+'/'+t);
+    const partial=t!==completedTick(t,zone,minutes);
+    const register=difference(points.get(from),points.get(t),t-from);
+    const proof=opticalRates.get(from+'/'+t)??(minutes===60&&partial&&register
+      ?partialVolume(opticalRates,from,t,register.use):null);
     const interpolated=minutes===60&&t-from===hourMs&&proof?.basis==='interpolated_hour';
     if(profile.blocked?.includes(t)||(!interpolated&&missingChange(from,t)))continue;
     let q;
@@ -1030,7 +1044,7 @@ function registerSummary(hourly,start,end,minutes,view,rateDetail=null){
     }else{
       // A cold register-only preview can draw the total while the rate proof loads.
       if(data.published||waitingForRates)continue;
-      q=difference(points.get(from),points.get(t),t-from);
+      q=register;
       if(!q)continue;
       applyIntervalBounds(q,from,t);
       useMeasuredRange(q,from,t);
@@ -1038,6 +1052,11 @@ function registerSummary(hourly,start,end,minutes,view,rateDetail=null){
       if(selected && selected[0]<=q.use+.000002 && q.use<=selected[1]+.000002)
         q.bounds=[Math.max(q.bounds?.[0]??0,Math.min(selected[0],q.use)),
                   Math.min(q.bounds?.[1]??Infinity,Math.max(selected[1],q.use))];
+    }
+    if(partial && !proof && profile.intervalEvidence){
+      q.bounds=null;
+      const point=stops.get(t).point;
+      if(point){point[2]=null;point[3]=null;}
     }
     const gap=profile.gaps.find(([l,r])=>l<t&&t<r||l<from&&from<r)||
       profile.gaps.find(([l,r])=>r-l>=600000&&l<t&&from<r);
@@ -1097,8 +1116,20 @@ function registerSummary(hourly,start,end,minutes,view,rateDetail=null){
   const endEvent=end===Date.parse(calendarRegister?.measured_at)?calendarRegister.event_id:
     end===profile.registerHead?.[0]?profile.registerHead[2]:end===view?.stamp?view.event:null;
   if(endEvent&&!browsing)host.dataset.endEvent=String(endEvent);else delete host.dataset.endEvent;
-  drawDay([],start,zone,JSON.stringify(['register',data.end,start,end,minutes,data.published?'published':'verified',rateDetail?.status]),null,hourly.midnight,null,ordered,
+  drawDay([],start,zone,JSON.stringify(['register',data.end,start,end,minutes,data.published?'published':'verified',rateDetail?.status,hourly.tail?.proof?.bands]),null,hourly.midnight,null,ordered,
     [],null,null,null,{series,extent,resets,edges,profile:true});
+}
+function requestChartTail(hourly,head,end){
+  if(hourly.tail?.event===head.event_id)return;
+  const tail={event:head.event_id};
+  hourly.tail=tail;
+  fetch('api/chart-tail?end='+end,{cache:'no-store',signal:AbortSignal.timeout(10000)})
+    .then(r=>r.ok?r.json():null).then(row=>{
+      if(calendar!==hourly||hourly.tail!==tail||row?.event!==head.event_id||row.digest!==head.source_sha256||
+         row.end!==end||row.start!==completedTick(end,hourly.zone,10)||!row.proof)return;
+      Object.assign(tail,row);
+      showSummary(dayView);
+    }).catch(()=>{});
 }
 function showSummary(view){
   const hourly=browsing?.hourly??calendar;
@@ -1139,8 +1170,14 @@ function showSummary(view){
         const high=calendarRegister.upper_ft3==null?null:Number(calendarRegister.upper_ft3);
         if(Number.isFinite(low)&&Number.isFinite(high)&&low<=value&&value<=high &&
            (!profile.ceiling||value-head[1]<=profile.ceiling*(t-at)/1000)){
-          const tail=[t,value,low,high,head[4]];
-          chart={...hourly,data:{...data,registerProfile:{...profile,points:[...points.filter(p=>p[0]<t),tail]}}};
+          const previous=points.findLast(p=>p[0]<at&&p[4]===head[4]);
+          const floor=Math.max(low,head[2]??0,previous?.[2]??0);
+          const tail=[t,value,floor<=value?floor:low,high,head[4]];
+          if(profile.intervalEvidence)requestChartTail(hourly,calendarRegister,t);
+          const rates=profile.rateIntervals??[],extra=hourly.tail;
+          const rateIntervals=extra?.end===t&&extra.event===calendarRegister.event_id&&extra.proof
+            ?[...rates,[extra.start,t,extra.proof]]:rates;
+          chart={...hourly,data:{...data,registerProfile:{...profile,points:[...points.filter(p=>p[0]<t),tail],rateIntervals}}};
           end=t;
         }
       }
