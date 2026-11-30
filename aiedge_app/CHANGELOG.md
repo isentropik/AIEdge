@@ -1,3 +1,9 @@
+## 0.2.0-dev167
+
+- Reconcile chart levels and rate ranges using saved dial measurements across time scales.
+- Browse a retained date and keep the period picker open during live updates.
+- Show the source time of an older tracked total. Give background originals the available idle transfer time and defer JPEG requests when a short lighting or idle slot is about to end.
+
 ## 0.2.0-dev166
 
 - Use photographed slow and fine dial movement to bound an hourly rate across an interior capture gap.

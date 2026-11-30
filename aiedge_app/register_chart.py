@@ -167,8 +167,11 @@ def reconcile(points, legs, bands_at, gaps, near_register, ceiling, tracked_chan
     # Nominal changes are preferences inside the independent measurement
     # bounds. Preserve verified whole-hour totals first, then finer legs.
     bounded=[row.copy() for row in dist]
-    for i,j,q in sorted(accepted,key=lambda row:row[2]['start']-row[2]['end']):
-        if q['end']-q['start']==3600000 and q.get('basis') in ('fine_dial','carried_register','photo_replay') and q.get('use') is not None:
+    def preference(row):
+        q=row[2]
+        return (q.get('nominal_basis')!='register',q['start']-q['end'])
+    for i,j,q in sorted(accepted,key=preference):
+        if q['end']-q['start']==3600000 and q.get('basis') in ('optical','fine_dial','carried_register','photo_replay') and q.get('use') is not None:
             use=round(q['use']*scale)
             add(i,j,max(0,use-1),use+1)
     for i,j,q in accepted:
@@ -214,7 +217,7 @@ def reconcile(points, legs, bands_at, gaps, near_register, ceiling, tracked_chan
         if not choose_turns(turns):
             raise InconsistentConstraints('incompatible optical turns')
     undo=None
-    for i,j,q in sorted(accepted,key=lambda row:row[2]['start']-row[2]['end']):
+    for i,j,q in sorted(accepted,key=preference):
         if q.get('use') is not None:
             use=round(q['use']*scale)
             add(i,j,max(0,use-1),use+1)
@@ -276,7 +279,7 @@ def sample(times, levels, t):
     return (a[0] + fraction*(b[0]-a[0]), a[1], b[2], a[3])
 
 
-def register_profile(stamp, zone, registers, daily, hours, gaps, cuts, photos, ceiling, fine_legs=(), dial=None, gap_flow=()):
+def register_profile(stamp, zone, registers, daily, hours, gaps, cuts, photos, ceiling, fine_legs=(), dial=None, gap_flow=(), rate_intervals=(), recovery_bands=None):
     """Use absolute anchors and independently measured travel. Never edit an observation."""
     raw = [p for p in registers if p[5][1] == 'photo_anchored_fine_dial']
     anchors = {}
@@ -454,6 +457,7 @@ def register_profile(stamp, zone, registers, daily, hours, gaps, cuts, photos, c
     for g in estimates:
         ticks.update((g['start'],g['end']))
     ticks.update((times[0], times[-1], stamp))
+    ticks.update(recovery_bands or {})
     if raw:
         ticks.add(raw[-1][0])
     for t in range(times[0]//60000*60000, stamp+1, 60000):
@@ -477,6 +481,8 @@ def register_profile(stamp, zone, registers, daily, hours, gaps, cuts, photos, c
                 frame_ranges[t]=(min(values),max(values))
     for point in points:
         t,v,lo,hi,_=point
+        if recovery_bands and t in recovery_bands:
+            bands_at[t]=recovery_bands[t]
         if t in projected and t not in photos and lo is not None and hi is not None:
             q=projected[t]
             ranges=[(max(a,lo),min(b,hi)) for a,b in q['bands'] if a<=hi and lo<=b]
@@ -541,8 +547,21 @@ def register_profile(stamp, zone, registers, daily, hours, gaps, cuts, photos, c
         left,right=sampled[a[0]],sampled[b[0]]
         if left and right and left[3]==right[3] and left[0]<=right[0]:
             tracked_changes.append((a[0],b[0],right[0]-left[0]))
+    # A measured relative change is useful even when Recorder could not establish
+    # both absolute clock readings. Apply it to the shared trajectory before
+    # selecting display levels or projecting midnight-to-tick ranges.
+    optical=[]
+    for a,b,proof in rate_intervals:
+        bands=proof.get('bands') or []
+        use=proof.get('use')
+        if len(bands)!=1 or use is None:
+            continue
+        lo,hi=bands[0]
+        if not 0<=lo<=use<=hi or not isfinite(hi):
+            continue
+        optical.append(dict(start=a,end=b,bounds=[lo,hi],basis='optical',nominal_basis=proof.get('basis'),use=use))
     try:
-        conflicts=reconcile(points,[*hours,*fine_legs,*estimates],bands_at,out['gaps'],near,ceiling,tracked_changes)
+        conflicts=reconcile(points,[*optical,*hours,*fine_legs,*estimates],bands_at,out['gaps'],near,ceiling,tracked_changes)
     except InconsistentConstraints as exc:
         conflicts=None
         out['reconciliationIssue']=str(exc) or 'work limit'
@@ -551,7 +570,10 @@ def register_profile(stamp, zone, registers, daily, hours, gaps, cuts, photos, c
     if conflicts is not None:
         measured = [[q['start'],q['end'],*q['bounds']] for q in hours if q.get('bounds')]
         gap_bounds=[[q['start'],q['end'],*q['bounds']] for q in estimates]
-        out['changeBounds'] = measured_change_bounds(points,out['openings'],[*measured,*fine_bounds,*gap_bounds],conflicts)
+        optical_bounds=[[q['start'],q['end'],*q['bounds']] for q in optical]
+        out['changeBounds'] = measured_change_bounds(points,out['openings'],[*measured,*fine_bounds,*gap_bounds,*optical_bounds],conflicts)
+        if optical:
+            out['sharedRateBounds']=True
     by_time={p[0]:p for p in points}
     out['recoveredGaps'],out['unknownGaps']=[],[]
     supported=set(near)

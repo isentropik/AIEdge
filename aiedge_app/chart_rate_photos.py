@@ -2,7 +2,7 @@
 from datetime import datetime
 from capture_clock import interval
 from dial_travel import phases
-from optical_rate import interrupted_volume, solve
+from optical_rate import interrupted_volume, observed_interval, solve
 
 GUARD_MS = 120000
 PAGE = 64
@@ -51,7 +51,7 @@ class ChartRatePhotos:
         if key in self.results:
             return self.results[key]
         breaks=sorted(c for c in cuts if first<c<=last)
-        if (interior and (len(breaks)!=1 or register is None)) or (breaks and not interior):
+        if (interior and not breaks) or (breaks and not interior):
             return None
         samples=self.read(db,document,source,left,right,head)
         def linked(e):
@@ -68,11 +68,22 @@ class ChartRatePhotos:
         while after<right and linked(after+1) and samples[after+1][1][0]<=end+GUARD_MS:
             after+=1
         rows=[samples[e][1] for e in range(before,after+1)]
-        if interior:
+        if interior and any(not start<samples[c-1][1][0]<samples[c][1][0]<end for c in breaks):
+            return None
+        if interior and len(breaks)==1 and register is not None:
             split=breaks[0]-before
             result=interrupted_volume(rows[:split],rows[split:],start,end,document['maximum_rate_per_second'],5,1000,allowance,register)
-        else:
+        elif not interior:
             result=solve(rows,start,end,document['maximum_rate_per_second'],5,1000,allowance,register)
+        else:
+            result=None
+        if not result or result.get('use') is None:
+            bounded=observed_interval(rows,start,end,document['maximum_rate_per_second'],5,1000,allowance,
+                                      [samples[c][1][0] for c in breaks])
+            if bounded:
+                if breaks:
+                    bounded['interiorGaps']=[[int(samples[c-1][1][0]),int(samples[c][1][0])] for c in breaks]
+                result=bounded
         if result is not None:
             if len(self.results)>=256:
                 self.results.pop(next(iter(self.results)))

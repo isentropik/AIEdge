@@ -328,6 +328,8 @@ button.step {display:grid; place-content:center; width:44px; height:44px; paddin
 #gas-period-picker {position:absolute; z-index:5; top:calc(100% + 6px); left:50%; transform:translateX(-50%); width:min(310px,calc(100vw - 42px));
   padding:12px; border-radius:13px; background:var(--paper); box-shadow:0 12px 32px #0004; border:1px solid var(--edge); text-align:left;}
 #gas-period-picker strong {display:block; font-size:15px; margin:2px 8px 8px;}
+#gas-period-picker label {display:block; margin:4px 8px; font-size:13px;}
+#gas-history-date {box-sizing:border-box; width:calc(100% - 16px); margin:0 8px 8px; min-height:44px; color:inherit; background:var(--bg); border:1px solid var(--edge); border-radius:6px; padding:6px;}
 #gas-period-options {display:grid; max-height:min(250px,42vh); overflow-y:auto;}
 #gas-period-options button {display:flex; justify-content:space-between; align-items:center; text-align:left; min-height:44px; font-size:14px; padding:7px 9px; border-radius:6px;}
 #gas-period-options button[aria-current=true] {color:var(--series); background:var(--bg); font-weight:650;}

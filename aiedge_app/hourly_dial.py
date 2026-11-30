@@ -119,6 +119,87 @@ class LedgerHours:
         from chart_gap_flow import photo_gaps
         return photo_gaps(self.store,start,stamp,state,document,rate,self.gap_originals)
 
+    def recovery_brackets(self, registers, sources, document, allowance, conflicts):
+        """Independently bracket the first readings from a disputed recovery anchor."""
+        from original_dials import saved
+        from optical_rate import solve
+        if not sources or allowance is None:
+            return {},[]
+        revision=validate(document)[1]
+        alternatives={}
+        evidence=[]
+        with self.lock,self.store.connect() as db:
+            required={'original_dial_evidence','original_receipts','compact_exposures'}
+            if not required.issubset(r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")):
+                return {},[]
+            for previous,first in zip(registers,registers[1:]):
+                if first[0]-previous[0]<660000 or not any(a<first[0] and previous[0]<b for a,b,*_ in conflicts):
+                    continue
+                record=sources.get((first[3],first[6]),{})
+                anchor=record.get('anchor_event_id')
+                camera=record.get('camera')
+                if not camera:
+                    found=db.execute('SELECT camera FROM capture_events WHERE event_id=?',(first[3],)).fetchone()
+                    camera=found[0] if found else None
+                if not camera or not anchor or not previous[3]<anchor<=first[3] or first[3]-anchor>18:
+                    continue
+                source=dict(camera=camera,format_id=revision)
+                # Compare independent originals on both sides of the anchor.
+                rows=db.execute('SELECT r.event_id,r.sha FROM original_receipts r JOIN compact_exposures c '
+                    'ON c.event_id=r.event_id AND c.original_sha=r.sha AND c.packet_sha=r.proof_sha AND c.pipeline=? '
+                    'JOIN frames f ON f.camera=r.camera AND f.frame_id=r.frame AND f.sha256=r.sha AND f.bytes=r.size '
+                    'JOIN capture_events e ON e.event_id=r.event_id AND e.camera=f.camera AND e.frame_id=f.frame_id '
+                    'WHERE r.camera=? AND r.event_id BETWEEN ? AND ? ORDER BY r.event_id',
+                    (document['pipeline_id'],camera,anchor-18,anchor+36)).fetchall()
+                if dict(rows).get(anchor)!=record.get('anchor_source_sha256'):
+                    continue
+                bands={}
+                for e,sha in rows:
+                    try:
+                        finding=saved(db,sha,revision,document['pipeline_id'])
+                    except (ValueError,TypeError,KeyError):
+                        # A damaged optional observation cannot challenge Recorder.
+                        continue
+                    if finding and finding['bands_ft3']:
+                        bands[e]=[(float(l),float(h)) for l,h in finding['bands_ft3']]
+                before=max((e for e in bands if e<anchor),default=None)
+                if before is None or anchor not in bands:
+                    continue
+                for row in registers:
+                    t,_,outer,e,_,_,sha=row
+                    if not first[3]<=e<=anchor+24 or not outer or sources.get((e,sha),{}).get('anchor_event_id')!=anchor:
+                        continue
+                    after=next((k for k in bands if k>e),None)
+                    if after is None or db.execute('SELECT 1 FROM capture_failure_boundaries WHERE after_event_id>=? AND after_event_id<? '
+                        'UNION ALL SELECT 1 FROM consumption_segment_links WHERE first_event>? AND first_event<=? LIMIT 1',
+                        (before,after,before,after)).fetchone():
+                        continue
+                    samples=self.rate_photos.read(db,document,source,before,after,after)
+                    if any(k not in samples for k in range(before,after+1)) or samples[e][0]['source_sha256']!=sha:
+                        continue
+                    seq=[samples[k] for k in range(before,after+1)]
+                    if any(a['context_id']!=b['context_id'] or interval(a,b)['state']!='continuous'
+                           for (a,_),(b,_) in zip(seq,seq[1:])):
+                        continue
+                    observations=[r for _,r in seq]
+                    def movement(i,j):
+                        part=observations[i-before:j-before+1]
+                        proof=solve(part,part[0][0],part[-1][0],document['maximum_rate_per_second'],5,1000,allowance)
+                        return proof['bands'][0] if proof and proof.get('use') is not None and len(proof['bands'])==1 else None
+                    left,right=movement(before,e),movement(e,after)
+                    if not left or not right or max(left[1],right[1])>=2.5:
+                        continue
+                    possible=[]
+                    for a,b in bands[before]:
+                        for c,d in bands[after]:
+                            lo,hi=max(a+left[0],c-right[1]),min(b+left[1],d-right[0])
+                            if lo<=hi:possible.append((lo,hi))
+                    if possible and max(h for _,h in possible)>float(outer[1]):
+                        alternatives[t]=possible
+                        evidence.append(dict(time=t,event=e,anchor=anchor,brackets=[before,after],
+                                             recorded=list(map(float,outer)),photoBands=possible))
+        return alternatives,evidence
+
     def live_tail(self,start,end,state,document,policy):
         """Read at most the unfinished ten-minute interval for this exact publication."""
         from chart_rate_photos import comparison_allowance
@@ -344,6 +425,8 @@ class LedgerHours:
                             anchor = dict(anchor,reference_time=ticks[prev],reference_value=float(reference))
                         return anchor
                 return None
+            failure_events=[r[0]+1 for r in db.execute('SELECT DISTINCT after_event_id FROM capture_failure_boundaries '
+                'WHERE after_event_id BETWEEN ? AND ? ORDER BY after_event_id',(rows[0][1],rows[-1][1]-1))] if rows and allowance is not None else []
             for i,(start,end) in enumerate(zip(times,times[1:])):
                 left,right = bisect_left(stamps,start),bisect_left(stamps,end)
                 if left==len(rows) or right==len(rows):
@@ -409,18 +492,23 @@ class LedgerHours:
                     if pair:
                         result[ticks[i+1]]=dict(pair,start=ticks[i],end=ticks[i+1])
                 leg=result.get(ticks[i+1])
-                if allowance is not None and published and any(l<ticks[i+1] and ticks[i]<r for l,r in gaps):
+                crosses_failure=bisect_right(failure_events,last)>bisect_right(failure_events,first)
+                interrupted=crosses_failure or any(l<ticks[i+1] and ticks[i]<r for l,r in gaps)
+                if allowance is not None and published and interrupted:
                     a,b=published.get(ticks[i]),published.get(ticks[i+1])
+                    register=None
                     if (a and b and a[1] and b[1] and a[2]==b[2] and a[2][1]=='photo_anchored_fine_dial'
                             and a[0]<=b[0]):
                         delta=float(b[0]-a[0])
                         bounds=(max(0.,float(b[1][0]-a[1][1])),float(b[1][1]-a[1][0]))
-                        proof=self.rate_photos.get(db,document,source,allowance,ticks[i],ticks[i+1],
-                            first,last,state['event_id'],(delta,*bounds),interior=True)
-                        if proof:
-                            result[ticks[i+1]]=dict(leg or dict(start=ticks[i],end=ticks[i+1],basis='register',
-                                use=delta,bounds=list(bounds),supported_spans=[]),optical_rate=proof)
-                if allowance is not None and leg and not any(l<ticks[i+1] and ticks[i]<r for l,r in gaps):
+                        register=(delta,*bounds)
+                    proof=self.rate_photos.get(db,document,source,allowance,ticks[i],ticks[i+1],
+                        first,last,state['event_id'],register,interior=True)
+                    if proof and proof.get('use') is not None and proof.get('bands'):
+                        fallback=dict(start=ticks[i],end=ticks[i+1],basis='register' if register else 'estimated_dial',
+                                      use=proof['use'],bounds=proof['bands'][0],supported_spans=[])
+                        result[ticks[i+1]]=dict(leg or fallback,optical_rate=proof)
+                if allowance is not None and leg and not interrupted:
                     rate_evidence=self.rate_photos.get(db,document,source,allowance,ticks[i],ticks[i+1],
                                                        first,last,state['event_id'])
                     if rate_evidence and rate_evidence.get('reason')=='insufficient_motion_samples' and published:

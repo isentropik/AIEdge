@@ -284,7 +284,9 @@ def handler(store,ingress,collector,recognition=None,setup=None,reading_format=N
                     if interval not in (['10'],['60']):raise ValueError()
                     end=int(query['end'][0])
                     now=int(datetime.now(timezone.utc).timestamp()*1000)
-                    if not now-172800000<=end<=now+60000:raise ValueError()
+                    # Bound each request by its chart window. Recorder and the
+                    # ledger determine whether a particular past date has data.
+                    if not 3*86400000<=end<=now+60000:raise ValueError()
                 except (KeyError,TypeError,ValueError):
                     self.reply({'error':'invalid_chart_time'},400);return
                 try:

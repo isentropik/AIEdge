@@ -273,21 +273,30 @@ class CompactTests(unittest.TestCase):
             self.assertEqual(db.execute('SELECT sequence FROM original_download').fetchall(),[(9,)])
 
     def test_short_idle_step_can_use_remaining_slack_but_never_the_next_capture(self):
-        for due,expected in ((105,[101.5,102.255]),(102,[101.5])):
+        for due,expected in ((105,[104.75]),(102,[]),(180,[110])):
             clock=[100.0]
+            self.worker.confirmed_ack_head=None
             deadlines=[]
             def advance(deadline):
                 deadlines.append(deadline)
                 if len(deadlines)==1:
-                    clock[0]+=.755
+                    clock[0]+=1.8
                     self.worker.confirmed_ack_head=(9,)
-                    raise q.OriginalWindowEnded()
                 return False
             with patch.object(q.time,'monotonic',side_effect=lambda:clock[0]),patch.object(self.worker,'_advance_original',side_effect=advance):
                 self.worker.idle(threading.Event(),due)
             self.assertEqual(len(deadlines),len(expected))
             for actual,want in zip(deadlines,expected):
                 self.assertAlmostEqual(actual,want)
+
+    def test_short_settling_slot_leaves_jpeg_queued_and_allows_an_already_confirmed_ack(self):
+        stop=threading.Event()
+        with patch.object(stop,'wait',return_value=False),patch.object(q.time,'monotonic',return_value=100.8),patch.object(self.worker,'_advance_original',return_value=False) as advance:
+            self.worker._while_settling(stop,100.)
+            advance.assert_not_called()
+            self.worker.confirmed_ack_head=(9,)
+            self.worker._while_settling(stop,100.)
+            advance.assert_called_once_with(102.2)
 
     def test_ack_head_change_while_deferred_does_not_remove_new_photo(self):
         self.collect('1')

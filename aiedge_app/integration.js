@@ -351,8 +351,10 @@ function renderChartHeadline(){
  setOptional('usage-assumption',(result.partial?'Register change · partial daily opening':'Register change since midnight')+
    (result.reconciled?' · dial turns reconciled':''));
  const tracked=usage.daily_nominal;
- setOptional('usage-bounds',tracked?.method==='nominal_meter_movement_v1'&&tracked.value_ft3!=null?
-   'Tracked dial movement '+displayedVolume(tracked.value_ft3,2)+' ft³':'');
+ const trackedSource=sourceOf(tracked);
+ setOptional('usage-bounds',trackedSource && tracked.method==='nominal_meter_movement_v1'&&tracked.value_ft3!=null?
+   'Tracked dial movement '+displayedVolume(tracked.value_ft3,2)+' ft³'+
+     (sameEvent(trackedSource,source)?'':' · through '+measuredLine(trackedSource,zone)):'');
 }
 function render(state) {
  const mqtt = state?.mqtt;
