@@ -11,7 +11,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from io import BytesIO
 
 from PIL import Image
@@ -124,6 +124,84 @@ def initialize(db):
     db.execute('CREATE INDEX IF NOT EXISTS original_receipts_event ON original_receipts(camera,event_id)')
 
 
+def original_brackets(db,before):
+    return db.execute('SELECT e.camera,k.clock_id,k.monotonic_us,f.captured_at,a.rowid FROM capture_events e '
+                      'JOIN frames f USING(camera,frame_id) JOIN capture_clocks k USING(camera,frame_id) '
+                      'JOIN continuous_capture_outcomes o USING(event_id) JOIN continuous_capture_attempts a USING(attempt_id) '
+                      "WHERE e.event_id IN (?,?) AND o.outcome='committed' ORDER BY e.event_id",(before,before+1)).fetchall()
+
+
+def recovered_request_original(db, attempt):
+    """Read-only association. The failed POST and its unknown consumption stay intact."""
+    row=db.execute('SELECT a.after_event_id,t.attempt_id,b.evidence_json FROM continuous_capture_attempts a '
+                   'JOIN continuous_capture_outcomes o USING(attempt_id) '
+                   'JOIN capture_continuations c USING(attempt_id) '
+                   'LEFT JOIN capture_request_timeouts t USING(attempt_id) LEFT JOIN capture_transfer_timeouts b USING(attempt_id) '
+                   "WHERE a.attempt_id=? AND o.outcome='unknown' AND o.event_id IS NULL",(attempt,)).fetchone()
+    if not row or not db.execute("SELECT 1 FROM sqlite_schema WHERE name='original_proofs'").fetchone():
+        return None
+    before,preheader,body=row
+    expected=None
+    if body is not None:
+        try:
+            evidence=json.loads(body)
+        except (ValueError,TypeError):
+            return None
+        if (not isinstance(evidence,dict) or evidence.get('stage')!='compact_body' or
+                not sha(evidence.get('expected_sha256'))):return None
+        expected=evidence['expected_sha256']
+    elif not preheader:return None
+    anchors=original_brackets(db,before)
+    if len(anchors)!=2:return None
+    left,right=anchors
+    if left[:2]!=right[:2] or left[2]>=right[2] or left[4]>=right[4]:return None
+    camera,clock=left[:2]
+    windows=db.execute('SELECT a.attempt_id,a.started_at,o.finished_at FROM continuous_capture_attempts a '
+                       'LEFT JOIN continuous_capture_outcomes o USING(attempt_id) '
+                       'WHERE a.rowid BETWEEN ? AND ?',(left[4],right[4])).fetchall()
+    try:
+        stamps=[(i,datetime.fromisoformat(start),datetime.fromisoformat(end) if end else None) for i,start,end in windows]
+        anchor_dates=[datetime.fromisoformat(anchor[3]) for anchor in anchors]
+    except (TypeError,ValueError):
+        return None
+    if (any(d.utcoffset() is None for d in anchor_dates) or anchor_dates[1]<=anchor_dates[0] or
+            any(start.utcoffset() is None or (end and (end.utcoffset() is None or end<start)) for _,start,end in stamps)):
+        return None
+    target=next(((start,end) for i,start,end in stamps if i==attempt),None)
+    if not target or target[1] is None:return None
+    matches=[]
+    for seq,frame,source,size,proof in db.execute(
+            'SELECT seq,frame,sha,size,proof_sha FROM original_receipts WHERE camera=? AND event_id IS NULL',(camera,)):
+        if expected and proof!=expected:continue
+        if not isinstance(frame,str):return None
+        boot,sep,tick_text=frame.partition('-')
+        if boot!=clock or not sep or not re.fullmatch('[a-f0-9]{1,16}',tick_text):continue
+        tick=int(tick_text,16)
+        if not left[2]<tick<right[2]:continue
+        # Two independent clock projections and the original exposure time must
+        # fit the same POST. A clock correction or overlapping intent can veto it.
+        try:
+            projected=[at+timedelta(microseconds=tick-anchor[2]) for at,anchor in zip(anchor_dates,anchors)]
+        except OverflowError:
+            return None
+        if min(projected)<=target[0] or max(projected)>=target[1]:continue
+        saved=db.execute('SELECT packet FROM original_proofs WHERE camera=? AND seq=?',(camera,seq)).fetchone()
+        if not saved:return None
+        try:
+            meta,_=decode(saved[0],proof)
+            at=datetime.fromisoformat(meta['captured_at'])
+        except (ValueError,TypeError,KeyError,OSError,OverflowError,struct.error):
+            return None
+        if (meta['frame_id'],meta['source_sha256'],meta['source_bytes'])!=(frame,source,size):return None
+        earliest,latest=min(*projected,at),max(*projected,at)
+        if (earliest<=target[0] or latest>=target[1] or
+                any(i!=attempt and start<=latest and (end is None or end>=earliest) for i,start,end in stamps)):
+            return None
+        matches.append(dict(sequence=seq,frame_id=frame,captured_at=meta['captured_at'],sha256=source,
+                            bytes=size,proof_sha256=proof))
+    return matches[0] if len(matches)==1 else None
+
+
 class PartialCompact(BodyTimeout):
     """The camera advertised a retained packet before the capture response broke."""
     def __init__(self, evidence, headers, prefix, *, reset):
@@ -136,7 +214,42 @@ class OriginalWindowEnded(TimeoutError):
     """The next queue request did not start before capture reclaimed its time."""
 
 
-def request(camera,path,*,headers=None,body=None,deadline,limit,timing=None):
+def read_replay_part(reply, headers, total, length):
+    if (camera_header(reply.headers, 'Content-Type') != 'application/octet-stream' or
+            camera_header(reply.headers, 'X-AIEdge-SHA256') != headers['X-AIEdge-SHA256'] or
+            camera_header(reply.headers, 'X-AIEdge-Size') != str(total) or
+            camera_header(reply.headers, 'X-AIEdge-Offset') != headers['X-AIEdge-Offset'] or
+            camera_header(reply.headers, 'Content-Length') != str(length)):
+        raise ValueError('compact_replay_metadata')
+    # The firmware can resume at any byte. Keep only bytes from this bound
+    # response. The assembled packet must still pass its SHA-256 before use.
+    data = bytearray()
+    while len(data) < length:
+        remaining = length - len(data)
+        try:
+            block = reply.read1(remaining)
+        except http.client.IncompleteRead as exc:
+            if len(exc.partial) > remaining:
+                raise ValueError('compact_replay_length') from exc
+            data.extend(exc.partial)
+            if not data:
+                raise
+            break
+        except (TimeoutError, ConnectionError):
+            if not data:
+                raise
+            break
+        if not block:
+            if not data:
+                raise http.client.IncompleteRead(b'', remaining)
+            break
+        if len(block) > remaining:
+            raise ValueError('compact_replay_length')
+        data.extend(block)
+    return bytes(data)
+
+
+def request(camera,path,*,headers=None,body=None,deadline,limit,timing=None,replay_total=None):
     values = dict(headers or {})
     if camera.token:
         values['Authorization']='Bearer '+camera.token
@@ -169,6 +282,8 @@ def request(camera,path,*,headers=None,body=None,deadline,limit,timing=None):
         if reply.status != 200 or not re.fullmatch('[1-9][0-9]{0,5}',n) or int(n)>limit:
             raise ValueError('compact_response_length')
         expected=int(n)
+        if path=='/api/v1/compact/part':
+            return reply.headers, read_replay_part(reply, headers, replay_total, limit)
         if path=='/api/v1/compact':
             packet_sha=camera_header(reply.headers,'X-AIEdge-SHA256')
             if camera_header(reply.headers,'Content-Type')!='application/x-aiedge-q25' or not sha(packet_sha):
@@ -199,12 +314,15 @@ def request(camera,path,*,headers=None,body=None,deadline,limit,timing=None):
         return reply.headers,data
 
 
-def resume_compact(camera, partial, deadline):
+def resume_compact(camera, partial, deadline, *, post_header_seconds=0):
     expected = partial.evidence['expected_bytes']
     packet_sha = partial.evidence['expected_sha256']
     data = bytearray(partial.prefix)
     requests = 0
     failures = 0
+    # A replay GET needs no lamp settling. Use the observed POST latency to
+    # avoid abandoning a slow connection before even the first part can arrive.
+    part_budget = max(4, min(8, post_header_seconds - LIGHT_SETTLE_SECONDS))
     reason = 'deadline'
     while len(data) < expected:
         start = time.monotonic()
@@ -215,15 +333,11 @@ def resume_compact(camera, partial, deadline):
         length = min(REPLAY_CHUNK, expected - len(data))
         requests += 1
         # One slow GET must leave time for another read of the identical offset.
-        part_deadline = min(deadline, start + min(4 + 2*failures, 8))
+        part_deadline = min(deadline, start + part_budget)
         try:
-            headers, chunk = request(camera, '/api/v1/compact/part', deadline=part_deadline, limit=length,
+            headers, chunk = request(camera, '/api/v1/compact/part', deadline=part_deadline, limit=length, replay_total=expected,
                                      headers={'X-AIEdge-SHA256': packet_sha, 'X-AIEdge-Offset': offset})
-            if (headers is None or len(chunk) != length or
-                    camera_header(headers, 'Content-Type') != 'application/octet-stream' or
-                    camera_header(headers, 'X-AIEdge-SHA256') != packet_sha or
-                    camera_header(headers, 'X-AIEdge-Size') != str(expected) or
-                    camera_header(headers, 'X-AIEdge-Offset') != offset):
+            if headers is None:
                 raise ValueError('compact_replay_metadata')
         except (OSError,http.client.HTTPException,ValueError) as exc:
             cause = exc.reason if isinstance(exc,urllib.error.URLError) else exc
@@ -241,6 +355,10 @@ def resume_compact(camera, partial, deadline):
             if not retry:
                 partial.replay = (reason,len(data),requests)
                 raise partial from exc
+            # Keep the learned allowance for this packet. Resetting it on the
+            # next offset repeats the same header timeout on a slow link.
+            if reason == 'timeout':
+                part_budget = min(8, part_budget + 2)
             time.sleep(min(.25*2**min(failures,4),max(0,deadline-time.monotonic())))
             failures += 1
             continue
@@ -329,7 +447,8 @@ class CompactCapture:
                 headers={'Content-Type':'application/json','X-AIEdge-Anchor':str(int(self.force_anchor))},
                 deadline=time.monotonic()+20,limit=PACKET_LIMIT,timing=transport)
         except PartialCompact as partial:
-            data = resume_compact(self.camera, partial, posted + COMPACT_CYCLE_SECONDS)
+            data = resume_compact(self.camera, partial, posted + COMPACT_CYCLE_SECONDS,
+                                  post_header_seconds=transport.get('headers_at',posted)-posted)
             headers = partial.headers
             resumed_bytes = len(data) - len(partial.prefix)
         except urllib.error.HTTPError as e:
@@ -351,6 +470,10 @@ class CompactCapture:
                 activity[0] = CAPTURE_STORAGE
             packet_end=time.monotonic()
             self.previous_exchange_seconds=packet_end-posted
+            if interval is not None and self.previous_exchange_seconds >= interval/2:
+                # A quick status reply from before this slow transfer is stale
+                # timing evidence. Give the next passive GET its full window.
+                self.camera.fast_readiness=False
             cancel.set()
             if drain is not None:drain.join()
             joined=time.monotonic()
