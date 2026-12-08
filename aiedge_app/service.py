@@ -35,6 +35,9 @@ def publication_state(store,recognition,reading_format,consumption,photo_registe
             '_absolute_anchor_pending':bool(not blocked and after==event and accounted and
                     accounted.get('reason')=='consumption_partial_requires_full_anchor' and
                     type(accounted.get('event_id')) is int and event is not None and accounted['event_id']<event),
+            '_observed_publication_pending':bool(not blocked and after==event and accounted and
+                    (accounted.get('state')=='pending' or (type(accounted.get('event_id')) is int and
+                     event is not None and accounted['event_id']<event))),
             '_daily_publication_pending':daily_pending,'latest':latest,'reading':reading,'consumption':consumption_public,'format':saved['format'],'_timing_event_id':event,
             '_publication_segment_id':accounted.get('segment_id') if accounted else None}
     if photo_register is not None and consumption_public is not None:
@@ -513,6 +516,10 @@ def run_service(stop_signals):
             if photo_register and hasattr(recognition, 'observation_context'):
                 from original_meter import OriginalMeter
                 mqtt_output.gas_sensors.absolute.originals = OriginalMeter(store, recognition, photo_register)
+                if mqtt_output.output_mode == 'gas_consumption':
+                    from observed_gas import ObservedGas
+                    mqtt_output.observed_gas = ObservedGas(mqtt_output.gas_sensors.absolute.originals,
+                                                           mqtt_output.gas_sensors.checkpoint)
         except (OSError,ValueError,UnicodeError):
             configuration={'state':'invalid','code':'mqtt_identity_unavailable'};enabled=False
     camera=None

@@ -88,6 +88,8 @@ class MqttOutput:
         if output_mode not in MODES:raise ValueError('invalid_mqtt_output_mode')
         from ha_gas_sensors import GasSensors
         self.gas_sensors=GasSensors(directory)
+        self.observed_gas=None
+        self.observed_error=None
         from nominal_daily import NominalPublisher
         self.nominal = NominalPublisher(self.gas_sensors.checkpoint)
         self.nominal_error = None
@@ -163,6 +165,7 @@ class MqttOutput:
         if self.nominal_error:result['nominal_error']=self.nominal_error
         if self.recent_error:result['recent_error']=self.recent_error
         if self.range_error:result['range_error']=self.range_error
+        if self.observed_error:result['observed_error']=self.observed_error
         return result
     def _on_connect(self,client,userdata,flags,reason,properties):
         if reason.is_failure:self.error='mqtt_connection_rejected';return
@@ -296,6 +299,15 @@ class MqttOutput:
             self.rediscover.clear();self._reset_dedup()
         from mqtt_consumption import fresh_consumption
         state=(fresh_state if self.output_mode=='reading' else fresh_consumption)(snapshot,max(90,self.interval*3))
+        self.observed_error=None
+        if state is None and self.output_mode=='gas_consumption' and self.observed_gas:
+            import sqlite3
+            try:
+                state=self.observed_gas.state(snapshot,max(90,self.interval*3))
+            except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, IndexError, ArithmeticError):
+                # A projection failure must not interrupt the other gas sensors.
+                self.observed_error='observed_evidence_unavailable'
+                state=None
         if state and state['format_id']!=validate(document)[1]:state=None
         payload=json.dumps(state,sort_keys=True,allow_nan=False) if state else None
         if payload is None:
@@ -308,6 +320,11 @@ class MqttOutput:
         # at the same value. Timestamps/hashes stay in evidence/published payload,
         # but do not by themselves make equal numeric readings different.
         key=(state['value'],state['format_id'],snapshot.get('_publication_segment_id'))
+        optical=state.get('method')=='photo_relative_turn_count'
+        if self.output_mode!='reading':
+            key+=(state['last_reset'],)
+        if optical:
+            key+=(state['method'],state['minimum'],state['maximum'])
         now=self.clock()
         if not math.isfinite(now):raise ValueError('invalid_publication_clock')
         refresh=(self.last_state_ack is None or now<self.last_state_ack or
@@ -324,7 +341,7 @@ class MqttOutput:
             self.last_payload=payload
             self.last_key=key;self.last_state_ack=self.clock()
             outcome='success'
-            if self.output_mode=='gas_consumption' and state['value']>0:
+            if self.output_mode=='gas_consumption' and state['value']>0 and not optical:
                 self.last_acknowledged_estimate={k:state[k] for k in
                     ('value','event_id','source_sha256','captured_at','format_id','segment_id')}
                 if self.overview_format and state['format_id'] == self.overview_format:

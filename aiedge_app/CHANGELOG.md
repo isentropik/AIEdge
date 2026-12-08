@@ -1,3 +1,7 @@
+## 0.2.0-dev174
+
+- Recover observed gas consumption from calibrated photos and intervening fine-dial observations when their relative turn count is unique. Start a new observed interval after an ambiguous step or capture failure.
+
 ## 0.2.0-dev173
 
 - Publish tracked gas consumption for HA Energy with the existing meter message. Start a fresh baseline after a break or stale reading and persist the counter across restarts. The meter and its historical readings remain available separately.
