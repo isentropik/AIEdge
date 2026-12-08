@@ -1,3 +1,8 @@
+## 0.2.0-dev171
+
+- Recover the absolute meter when the 10,000 ft³ pointer overlaps a graduation. Check the visible tip against three printed marks and require the adjacent dial to corroborate the register position.
+- Use the same measured photo center when an original arrives after its fine-dial crop. Constrain the current meter range using recent verified originals and continuous intervening readings. Preserve unknown consumption across an outage.
+
 ## 0.2.0-dev170
 
 - Preserve a missed capture when the database is locked before the request. Resume scheduled capture once the writer clears and the ledger confirms the previous request finished.

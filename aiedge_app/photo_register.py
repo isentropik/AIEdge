@@ -184,18 +184,20 @@ def bracketed_tip(image, diff, item, guess, error, *, covered_division=False, ou
     def strokes(center, angles, radii, widths, moving):
         ray = rays(angles)
         ink = radial_samples(image, center, ray, radii)
-        change = radial_samples(diff, center, ray, radii) if moving or outer_tip else None
-        if ink is None or (moving or outer_tip) and change is None:
+        check_print = outer_tip or footprint
+        change = radial_samples(diff, center, ray, radii) if moving or check_print else None
+        if ink is None or (moving or check_print) and change is None:
             return []
         readings = []
         for i, row in enumerate(ink):
+            local_contrast = outer_tip or (footprint and not moving)
             value = dark_stroke(angles, row, widths, change[i] if moving else None,
-                                local_contrast=outer_tip, edges=footprint and moving)
+                                local_contrast=local_contrast, edges=footprint and moving)
             if value is None:
                 continue
-            if outer_tip and not moving:
+            if check_print and not moving:
                 # A moving tip protruding past the rim cannot serve as a printed tick.
-                reference = dark_stroke(angles, row+change[i], widths, local_contrast=True)
+                reference = dark_stroke(angles, row+change[i], widths, local_contrast=local_contrast)
                 if reference is None or abs(reference-value) > error:
                     continue
             readings.append(value)
@@ -261,6 +263,24 @@ def covered_upper_tip(image, diff, item, error):
     return found[:2] if found is not None and found[2] else None
 
 
+def indexed_upper_footprint(image, diff, item, error):
+    """Read a covered index where only the inner part of the tip is isolated."""
+    direct = indexed_tip(image, diff, item, error)
+    if direct is None:
+        return None
+    angle, spread = direct
+    tick = round(angle)
+    footprint = bracketed_tip(image, diff, item, tick, error, covered_division=True, footprint=True)
+    if footprint is None:
+        return None
+    middle, half_width, side_resolved = footprint
+    offset = displacement(angle, tick)
+    if (not side_resolved or abs(offset) <= spread or offset * displacement(middle, tick) <= 0
+            or abs(displacement(angle, middle)) + spread > half_width):
+        return None
+    return middle, half_width
+
+
 def hundreds(profile, ref, img, doc, positions, indices):
     """Intersect the envelope of both photo fits with every unaffected dial."""
     dials = doc["dials"]
@@ -283,6 +303,7 @@ def hundreds(profile, ref, img, doc, positions, indices):
     details = []
     indexed = False
     covered = False
+    inner_footprint = False
     for j in (len(dials) - 3, len(dials) - 2):
         index = dials[j]["index"]
         item = profile["dials"][index]
@@ -297,6 +318,9 @@ def hundreds(profile, ref, img, doc, positions, indices):
             upper_shaft = fit
             if fit is None:
                 fit = covered_upper_tip(aligned, diff, item, errors[j])
+            if fit is None:
+                fit = indexed_upper_footprint(aligned, diff, item, errors[j])
+                inner_footprint = fit is not None
         if j == len(dials)-2:
             indexed_fit = indexed_tip(aligned, diff, item, errors[j])
             if indexed_fit is None:
@@ -317,6 +341,10 @@ def hundreds(profile, ref, img, doc, positions, indices):
         fitted[j] = angle
         errors[j] += spread
         details.append(dict(index=index, model=positions[j], photo=angle, half_spread=spread))
+    if inner_footprint:
+        if not indexed or not all(confirmed):
+            return None
+        details[0]["method"] = "indexed_tip_within_visible_ink"
     # The lower dial must corroborate its model. A same-side upper-dial
     # correction also requires an independently visible printed index.
     wrapped = confirmed == [False, True] and positions[-3] - fitted[-3] >= 9
