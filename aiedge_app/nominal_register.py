@@ -8,6 +8,7 @@ from decimal import Decimal
 
 from daily_constraints import WorkLimit, bands, number
 from absolute_motion import project
+import tracked_gas
 
 
 def next_value(previous, current, limit):
@@ -202,6 +203,10 @@ class AbsolutePublisher:
                 record.pop('photo_register',None)
             if motion:
                 record['absolute_motion'] = motion
+            energy = tracked_gas.advance((prior or {}).get('tracked_gas'), motion, current, now, max_age,
+                                         snapshot['format'].get('maximum_rate_per_second'))
+            if energy:
+                record['tracked_gas'] = energy
             if not motion and not record['state']:
                 return
             if record != prior:
@@ -218,6 +223,11 @@ class AbsolutePublisher:
             display = dict(motion['display'])
             if not current:
                 display['status'] = 'held_at_last_reading'
+        if (energy and current and motion and energy['event'] == display['event_id']
+                and energy['at'] == display['measured_at'] and energy['sha'] == display['source_sha256']
+                and energy['level'] == str(display['value_ft3'])
+                and 0 <= (now-datetime.fromisoformat(energy['at'])).total_seconds() <= max_age):
+            display = dict(display, tracked_gas=tracked_gas.payload(energy))
         if self.displayed != (key, display):
             output._publish(output.base+'/absolute_nominal', json.dumps(display,allow_nan=False), True)
             self.displayed = key, display

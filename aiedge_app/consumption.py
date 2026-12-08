@@ -5,6 +5,7 @@ import capture_recovery
 import meter_identity
 from datetime import datetime
 from accounting_native import AccountingNative
+from consumption_checkpoint import Checkpoints
 from recognition import decode_result,MAX_RESULT_BYTES
 from reading_format import validate,display_quantity,finite_number
 from temporal_reading import TemporalReading
@@ -33,8 +34,13 @@ class Consumption:
             db.execute('SELECT segment_id,format_id,engine_id,first_event,gap_reason,document FROM consumption_segments LIMIT 0')
             db.execute('SELECT singleton,segment_id FROM consumption_active LIMIT 0')
             self.engine = meter_identity.accounting(db, self.native.identity, self.observation_context)
+            self.checkpoints=Checkpoints(self.native,library)
+            self.checkpoints.schema(db)
+            self.native=self.checkpoints.native
+            self.resumed=False
             db.execute('SELECT segment_id,event_id,result FROM consumption_records LIMIT 0')
     def _drop(self):
+        self.resumed=False
         if self.tracker:self.tracker.close()
         self.tracker=None;self.absolute=None;self.segment=None;self.previous=None;self.anchor=None;self.latest_accepted_full=None
     def _activate(self,segment,document):
@@ -52,7 +58,11 @@ class Consumption:
         self.cursor=segment['first_event']-1
         self.state={'state':'recovering','value':None,'segment_id':segment['segment_id'],
                     'accuracy_verified':False,'training_allowed':False}
+        with self.store.connect() as db:
+            db.execute('BEGIN')
+            self.resumed=self.checkpoints.restore(db,self)
     def _create(self,identity,document,first,gap,expected):
+        self.checkpoints.generation=0
         segment={'segment_id':uuid.uuid4().hex,'format_id':identity,'engine_id':self.engine,'first_event':first,'gap_reason':gap}
         tracker=self.native.tracker(document)
         try:
@@ -138,8 +148,12 @@ class Consumption:
                     WHERE e.event_id>? ORDER BY e.event_id LIMIT 1""",(MAX_RESULT_BYTES,reader.pipeline_id,self.cursor)).fetchone()
                 cached=db.execute('SELECT CASE WHEN length(CAST(result AS BLOB))<=? THEN result ELSE NULL END FROM consumption_records WHERE segment_id=? AND event_id=?',(MAX_RECORD_BYTES,self.segment['segment_id'],row[0])).fetchone() if row else None
             if not row:
+                if self.resumed:
+                    self.resumed=False
+                    return True
                 if self.state.get('state')=='recovering':self.state={**self.state,'state':'waiting_for_image'}
                 return False
+            self.resumed=False
             event,camera,stamp,digest,clock,tick,encoded,inferred=row
             if self.observation_context is not None:
                 if getattr(self.recognition,'observation_context',None)!=self.observation_context:
@@ -248,6 +262,7 @@ class Consumption:
                     indexed=db.execute('SELECT result_sha256 FROM consumption_accepted_full_observations WHERE segment_id=? AND event_id=?',(self.segment['segment_id'],event)).fetchone()
                     if indexed and indexed[0]!=result_sha:raise ValueError('consumption_saved_full_observation_invalid')
                     if not indexed:db.execute('INSERT INTO consumption_accepted_full_observations VALUES(?,?,?)',(self.segment['segment_id'],event,result_sha))
+                self.checkpoints.save(db,self,event,encoded_output)
         except (OSError,sqlite3.Error,SegmentChanged,ValueError,TypeError,KeyError,RecursionError):
             self._drop();self.last_error='consumption_commit_requires_reconstruction'
             raise

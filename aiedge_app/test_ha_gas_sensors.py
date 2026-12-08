@@ -72,16 +72,17 @@ class GasSensorTests(unittest.TestCase):
         output=SimpleNamespace(base='aiedge/test',interval=15,config={'unique_id':'fixture','device':{}},
                                _publish=lambda topic,payload,retain:records.append((topic,json.loads(payload),retain)))
         self.sensors.discover(output)
-        self.assertEqual(len(records),26)
-        self.assertEqual(len({r[0] for r in records}),26)
+        self.assertEqual(len(records),27)
+        self.assertEqual(len({r[0] for r in records}),27)
         enabled=[cfg for _,cfg,_ in records if cfg['enabled_by_default']]
-        self.assertEqual([cfg['unique_id'] for cfg in enabled],['fixture_daily_nominal','fixture_absolute_nominal'])
+        self.assertEqual([cfg['unique_id'] for cfg in enabled],['fixture_daily_nominal','fixture_absolute_nominal','fixture_tracked_gas'])
+        self.assertIn('as_timestamp',enabled[2]['availability_template'])
         self.assertEqual(enabled[1]['device_class'],'gas')
         self.assertNotIn('last_reset_value_template',enabled[1])
         self.assertNotIn('state_class',enabled[0])
         self.assertEqual(len(list(projected_sensors())),17)
         totals=[r[1] for r in records if r[1].get('state_class')=='total']
-        self.assertEqual([v['unique_id'] for v in totals],['fixture_absolute_nominal','fixture_confirmed_register'])
+        self.assertEqual([v['unique_id'] for v in totals],['fixture_absolute_nominal','fixture_tracked_gas','fixture_confirmed_register'])
         self.assertTrue(all(r[2] for r in records))
         self.assertNotIn('expire_after', enabled[0])
         self.assertNotIn('availability_topic', enabled[0])

@@ -50,8 +50,37 @@ def validate(blob,headers):
     if camera_header(headers,'X-AIEdge-SHA256')!=digest:raise ValueError('image_hash_mismatch')
     return frame,stamp.astimezone(timezone.utc).isoformat(),digest
 
+class PhotoCoverage:
+    """Completed UTC intervals with an evidenced exposure during this collector run."""
+    def __init__(self, camera, interval, started):
+        self.camera = camera
+        self.interval = interval
+        self.first = math.ceil(started / interval)
+        # A bit per occupied interval also handles late and duplicate receipts.
+        self.blocks = {}
+        self.lock = threading.Lock()
+
+    def observe(self, camera, stamp):
+        if camera != self.camera:
+            return
+        slot = math.floor(datetime.fromisoformat(stamp).timestamp() / self.interval) - self.first
+        if slot >= 0:
+            block, bit = divmod(slot, 1024)
+            with self.lock:
+                self.blocks[block] = self.blocks.get(block, 0) | (1 << bit)
+
+    def missing(self, until):
+        total = max(0, math.floor(until / self.interval) - self.first)
+        full, remainder = divmod(total, 1024)
+        with self.lock:
+            occupied = sum(bits.bit_count() for block,bits in self.blocks.items() if block < full)
+            occupied += (self.blocks.get(full, 0) & ((1 << remainder) - 1)).bit_count()
+        return total - occupied
+
+
 class Store:
     def __init__(self,directory):
+        self.photo_coverage = None
         self.root=Path(directory);(self.root/'images').mkdir(parents=True,exist_ok=True);self.lock=threading.Lock()
         self.performance=Timings()
         sync_directory(self.root)
@@ -139,8 +168,12 @@ class Store:
             db.execute('INSERT INTO frames VALUES(?,?,?,?,?,?,0)',(camera,frame,stamp,now(),digest,len(blob)))
             event=db.execute('INSERT INTO capture_events(camera,frame_id) VALUES(?,?)',(camera,frame)).lastrowid
             if clock is not None:db.execute('INSERT INTO capture_clocks VALUES(?,?,?,?)',(camera,frame,*clock))
+        self.note_exposure(camera, stamp)
         self.performance.admit(event,digest,request_started)
         return True
+    def note_exposure(self,camera,stamp):
+        if self.photo_coverage is not None:
+            self.photo_coverage.observe(camera,stamp)
     def fail(self,error,*,outcome='unknown',attempt=None,transfer=None,context=None,request_timeout=False,http_status=None,replay=None,readiness_probe=False):
         if outcome not in ('rejected','unknown'):raise ValueError('capture_failure_outcome_invalid')
         with self.lock,self.connect() as db:
@@ -550,6 +583,7 @@ class Collector:
                 result['transfer_failure_evidence']=evidence
             with self.schedule_lock:
                 result['schedule']={'mode':'minimum_start_interval','interval_seconds':self.interval,
+                                    'uncovered_photo_slots':self.store.photo_coverage.missing(time.time()) if self.store.photo_coverage else None,
                                     'missed_nominal_slots':self.missed_slots,'late_cycles':self.late_cycles,
                                     'recent_overruns':[dict(x) for x in self.overruns]}
         return result
@@ -565,10 +599,12 @@ class Collector:
                 self._recover_storage()
                 return
             self.storage_wait=False
+            recovered_ready = None
             if self.transfer_attempt:
                 phase='transfer_recovery'
-                self._recover_transfer()
-                return
+                recovered_ready = self._recover_transfer()
+                if recovered_ready is None:
+                    return
             # Only an actual ready response can admit the capture request.
             phase='camera_readiness'
             self.camera_state={'state':'checking','checked_at':now()}
@@ -576,7 +612,10 @@ class Collector:
             try:
                 with self.store.performance.measure('camera_readiness'):
                     scheduled=getattr(self.camera,'scheduled_readiness',None)
-                    readiness=scheduled(self.shutdown) if scheduled else self.camera.readiness()
+                    if recovered_ready is not None:
+                        readiness = recovered_ready
+                    else:
+                        readiness=scheduled(self.shutdown) if scheduled else self.camera.readiness()
             except Exception as error:
                 self.camera_state={'state':'unavailable','checked_at':now()}
                 retry_readiness=isinstance(error,ReadinessTransportError)
@@ -675,11 +714,19 @@ class Collector:
                 else:self.store.fail(self.last_error['error'],outcome=outcome,attempt=attempt)
                 with self.store.connect() as db:reason,self.rejections=capture_recovery.readiness(db,self.recovery_floor)
                 if qualified:
-                    with self.store.connect() as db:capture_recovery.transfer_review(db,self.recovery_floor,self.continuation_context(),attempt)
+                    retained = isinstance(e,capture_recovery.BodyTimeout) and e.evidence.get('original_retained') is True
+                    if not retained:
+                        with self.store.connect() as db:capture_recovery.transfer_review(db,self.recovery_floor,self.continuation_context(),attempt)
                     self.transfer_attempt=attempt
                     self.transfer_failures+=1
-                    self.readiness_retry_delay=min(60,6*2**min(self.transfer_failures-1,4))
-                    self.transfer_not_before=time.monotonic()+max(self.interval,self.readiness_retry_delay)
+                    if retained:
+                        # The next scheduled cycle checks readiness and may take
+                        # one new exposure. The original worker owns the old JPEG.
+                        self.readiness_retry_delay=0
+                        self.transfer_not_before=0
+                    else:
+                        self.readiness_retry_delay=min(60,6*2**min(self.transfer_failures-1,4))
+                        self.transfer_not_before=time.monotonic()+max(self.interval,self.readiness_retry_delay)
                     self.recovery_state='waiting_for_transfer_recovery'
                     return
             except (OSError,sqlite3.Error,ValueError) as commit_error:
@@ -781,7 +828,8 @@ class Collector:
     def _recover_transfer(self):
         """Accept one evidenced missing-image gap under the deployed policy.
 
-        Called with collector/camera locks. Never captures in this cycle.
+        Called with collector/camera locks. Return readiness for the next
+        scheduled exposure only when the failed exposure was retained.
         Typed body and response timeouts restore identity from their durable
         evidence; pending or unclassified attempts remain held.
         """
@@ -790,7 +838,12 @@ class Collector:
         context=self.continuation_context()
         with self.store.lock,self.store.connect() as db:
             db.execute('BEGIN')
-            review=recovery.transfer_review(db,self.recovery_floor,context,self.transfer_attempt)
+            evidence,context_hash=recovery.transfer_record(db,self.transfer_attempt)
+            retained=evidence.get('original_retained') is True
+            if recovery.digest(context)!=context_hash:
+                raise ValueError('transfer_context_changed')
+            if not retained:
+                review=recovery.transfer_review(db,self.recovery_floor,context,self.transfer_attempt)
         retry_started=None
         try:
             with self.store.performance.measure('camera_readiness'):
@@ -832,9 +885,12 @@ class Collector:
             if self.shutdown.is_set() or getattr(self.store,'active_capture_attempt',None):raise ValueError('transfer_stopping_or_active')
             # accept_continuation recomputes the full qualified review under
             # this write lock and compares the pre-probe token before writing.
-            request=dict(action='accept-gap-and-continue',attempt_id=self.transfer_attempt,
-                         review_sha256=review['review_sha256'],approval_reference=recovery.transfer_policy_for(recovery.transfer_record(db,self.transfer_attempt)[0]))
-            recovery.accept_continuation(db,self.recovery_floor,current,request,ready,transfer_policy=True)
+            if retained:
+                recovery.accept_retained_original(db,self.recovery_floor,current,self.transfer_attempt,ready)
+            else:
+                request=dict(action='accept-gap-and-continue',attempt_id=self.transfer_attempt,
+                             review_sha256=review['review_sha256'],approval_reference=recovery.transfer_policy_for(evidence))
+                recovery.accept_continuation(db,self.recovery_floor,current,request,ready,transfer_policy=True)
         self.transfer_attempt=None
         self.recovery_state='waiting_for_next_slot';self.last_error=None
         self.readiness_failures=0
@@ -843,6 +899,9 @@ class Collector:
         # charge its delay again after durable gap acceptance. Separate cycles
         # and the configured minimum interval still prevent overlapping POSTs.
         self.readiness_retry_delay=0
+        if retained:
+            self.transfer_not_before=0
+            return ready
         self.transfer_not_before=time.monotonic()+self.interval
     def run(self):
         if self.backup_work is None:
@@ -852,6 +911,7 @@ class Collector:
             return self._run(active)
 
     def _run(self, active):
+        self.store.photo_coverage = PhotoCoverage(getattr(self.camera,'origin',None), self.interval, time.time())
         planned_light_start=None
         while not self.shutdown.is_set():
             if self.stop.is_set():

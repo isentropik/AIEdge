@@ -11,6 +11,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
 
@@ -28,7 +29,10 @@ PACKET_LIMIT = 32768
 ORIGINAL_LIMIT = 262144
 REPLAY_CHUNK = 2048
 REPLAY_IDLE_SECONDS = 2
+REPLAY_PART_SECONDS = 4
 COMPACT_CYCLE_SECONDS = 30
+# Return the socket and record the outcome before the next scheduled start.
+SLOT_CLOSE_SECONDS = 0.25
 EMPTY_QUEUE_RECHECK_SECONDS = 60
 # Leave room for the camera to commit its queue cursor before replying.
 # Both the idle and light-settling workers can offer this within their existing limits.
@@ -250,7 +254,7 @@ def read_replay_part(reply, headers, total, length):
     return bytes(data)
 
 
-def request(camera,path,*,headers=None,body=None,deadline,limit,timing=None,replay_total=None):
+def request(camera,path,*,headers=None,body=None,deadline,limit,timing=None,replay_total=None,slot_end=None):
     values = dict(headers or {})
     if camera.token:
         values['Authorization']='Bearer '+camera.token
@@ -291,11 +295,21 @@ def request(camera,path,*,headers=None,body=None,deadline,limit,timing=None,repl
                 raise ValueError('compact_response_metadata')
             replay = camera_header(reply.headers, 'X-AIEdge-Compact-Replay') == '1'
             set_deadline = getattr(reply, 'set_body_deadline', None) if replay else None
+            retained_slot = slot_end is not None and replay and camera_header(reply.headers, 'X-AIEdge-Anchor') == '1'
+            if retained_slot:
+                # The firmware has already queued the JPEG and its proof. Allow
+                # an immediately buffered reply even if the headers arrived late.
+                deadline = min(deadline, max(slot_end - SLOT_CLOSE_SECONDS, time.monotonic() + .1))
             data=bytearray()
             try:
                 while len(data)<expected:
                     if set_deadline:
-                        set_deadline(min(deadline, time.monotonic()+REPLAY_IDLE_SECONDS))
+                        tick = time.monotonic()
+                        idle = REPLAY_IDLE_SECONDS
+                        if data and slot_end is not None:
+                            # Once the packet and prefix are known, reserve time for tail reads.
+                            idle = min(idle, max(1., (slot_end-tick)/4))
+                        set_deadline(min(deadline, tick+idle))
                     block=reply.read1(expected-len(data))
                     if not block:raise ConnectionResetError('compact body ended early')
                     data.extend(block)
@@ -315,15 +329,35 @@ def request(camera,path,*,headers=None,body=None,deadline,limit,timing=None,repl
         return reply.headers,data
 
 
-def resume_compact(camera, partial, deadline, *, post_header_seconds=0):
+def resume_compact(camera, partial, deadline, *, post_header_seconds=0, slot_end=None):
+    left = partial.evidence['expected_bytes'] - len(partial.prefix)
+    start = time.monotonic()
+    # Read-only GETs have no lighting delay. Allow for latency observed on the POST.
+    part_budget = max(REPLAY_PART_SECONDS, min(8, post_header_seconds - LIGHT_SETTLE_SECONDS))
+    if (slot_end is not None and 1 <= slot_end-start < 2*REPLAY_PART_SECONDS
+            and REPLAY_CHUNK < left <= 2*REPLAY_CHUNK):
+        # The two final offsets are known from the bound length and packet digest.
+        # Overlap connection/response latency. Only the main thread assembles bytes.
+        total = partial.evidence['expected_bytes']
+        offset = len(partial.prefix) + REPLAY_CHUNK
+        # A device can serialize the two replies. Allow the pair the same total
+        # time as sequential reads so a queued reply need not be requested again.
+        pair_deadline = min(deadline, start+2*part_budget)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(request, camera, '/api/v1/compact/part',
+                                 deadline=pair_deadline, limit=total-offset,
+                                 replay_total=total, headers={'X-AIEdge-SHA256':partial.evidence['expected_sha256'],
+                                                              'X-AIEdge-Offset':str(offset)})
+            return _resume_ranges(camera, partial, deadline, part_budget, offset, future, pair_deadline)
+    return _resume_ranges(camera, partial, deadline, part_budget)
+
+
+def _resume_ranges(camera, partial, deadline, part_budget, prefetched_offset=None, prefetched=None, pair_deadline=None):
     expected = partial.evidence['expected_bytes']
     packet_sha = partial.evidence['expected_sha256']
     data = bytearray(partial.prefix)
-    requests = 0
+    requests = int(prefetched is not None)
     failures = 0
-    # A replay GET needs no lamp settling. Use the observed POST latency to
-    # avoid abandoning a slow connection before even the first part can arrive.
-    part_budget = max(4, min(8, post_header_seconds - LIGHT_SETTLE_SECONDS))
     reason = 'deadline'
     while len(data) < expected:
         start = time.monotonic()
@@ -332,12 +366,23 @@ def resume_compact(camera, partial, deadline, *, post_header_seconds=0):
             raise partial
         offset = str(len(data))
         length = min(REPLAY_CHUNK, expected - len(data))
-        requests += 1
         # One slow GET must leave time for another read of the identical offset.
-        part_deadline = min(deadline, start + part_budget)
+        part_deadline = pair_deadline or min(deadline, start + part_budget)
+        pair_deadline = None
         try:
-            headers, chunk = request(camera, '/api/v1/compact/part', deadline=part_deadline, limit=length, replay_total=expected,
-                                     headers={'X-AIEdge-SHA256': packet_sha, 'X-AIEdge-Offset': offset})
+            if prefetched is not None and len(data) >= prefetched_offset:
+                saved, prefetched = prefetched, None
+                headers, chunk = saved.result()
+                # A short first range may have been retried from a nearer offset.
+                overlap = min(len(data)-prefetched_offset, len(chunk))
+                if data[prefetched_offset:prefetched_offset+overlap] != chunk[:overlap]:
+                    raise ValueError('compact_replay_overlap')
+                chunk = chunk[overlap:]
+            else:
+                requests += 1
+                headers, chunk = request(camera, '/api/v1/compact/part', deadline=part_deadline, limit=length,
+                                         replay_total=expected,
+                                         headers={'X-AIEdge-SHA256': packet_sha, 'X-AIEdge-Offset': offset})
             if headers is None:
                 raise ValueError('compact_replay_metadata')
         except (OSError,http.client.HTTPException,ValueError) as exc:
@@ -438,6 +483,9 @@ class CompactCapture:
             drain=threading.Thread(target=self._while_settling,args=(cancel,posted),name='aiedge-original-chunk')
             drain.start()
         transport={}
+        # nominal_slot is exposure time; the ten-second cycle starts at lamp-on.
+        slot_start = started if self.nominal_slot is None else self.nominal_slot - LIGHT_SETTLE_SECONDS
+        slot_end = slot_start + interval if interval else None
         if phases is not None:
             phases['concurrent_original_worker']=drain is not None
         activity = self.backup_activity
@@ -447,10 +495,26 @@ class CompactCapture:
         try:
             headers,data=request(self.camera,'/api/v1/compact',body=b'{}',
                 headers={'Content-Type':'application/json','X-AIEdge-Anchor':str(int(self.force_anchor))},
-                deadline=time.monotonic()+20,limit=PACKET_LIMIT,timing=transport)
+                deadline=time.monotonic()+20,limit=PACKET_LIMIT,timing=transport,slot_end=slot_end)
         except PartialCompact as partial:
-            data = resume_compact(self.camera, partial, posted + COMPACT_CYCLE_SECONDS,
-                                  post_header_seconds=transport.get('headers_at',posted)-posted)
+            replay_start = time.monotonic()
+            retained = slot_end is not None and camera_header(partial.headers, 'X-AIEdge-Anchor') == '1'
+            replay_deadline = posted + COMPACT_CYCLE_SECONDS
+            if retained:
+                replay_deadline = min(replay_deadline, slot_end - SLOT_CLOSE_SECONDS)
+            if phases is not None:
+                phases['compact_initial_body_s'] = round(replay_start-transport.get('headers_at',posted),3)
+            try:
+                data = resume_compact(self.camera, partial, replay_deadline, slot_end=slot_end,
+                                      post_header_seconds=transport.get('headers_at',posted)-posted)
+            except PartialCompact as error:
+                if retained and error.replay[0] in ('deadline','timeout','short_body','connection_error'):
+                    error.evidence['original_retained'] = True
+                    self.original_pending = True
+                raise
+            finally:
+                if phases is not None:
+                    phases['compact_replay_s'] = round(time.monotonic()-replay_start,3)
             headers = partial.headers
             resumed_bytes = len(data) - len(partial.prefix)
         except urllib.error.HTTPError as e:
@@ -516,6 +580,7 @@ class CompactCapture:
             db.execute('INSERT INTO capture_clocks VALUES(?,?,?,?)',(*key,m['clock'],m['monotonic_us']))
             db.execute('INSERT INTO compact_exposures VALUES(?,?,?,?,?,?,?,?,?)',(eid,packet_sha,data,source,
                        int(anchor=='1'),reader.pipeline_id,index,encoded,digest(encoded.encode())))
+        self.store.note_exposure(self.camera.origin, stamp)
         self.store.performance.admit(eid,source,started)
         verified=time.monotonic()
         if phases is not None:
@@ -610,7 +675,7 @@ class CompactCapture:
         return progressed
 
     def _proof(self,row,deadline):
-        """Recover proof for an orphan original without adding an observation across the gap."""
+        """Return the verified exposure timestamp once its proof is complete."""
         seq,source,total,_,frame,packet_sha=row
         camera=self.camera.origin
         with self.store.connect() as db:
@@ -620,7 +685,7 @@ class CompactCapture:
             meta,_=decode(packet,packet_sha)
             if (meta['frame_id'],meta['source_sha256'],meta['source_bytes'])!=(frame,source,total):
                 raise ValueError('original_proof_conflict')
-            return True
+            return meta['captured_at']
         offset=len(packet)
         hdr={'X-AIEdge-Offset':str(offset),'X-AIEdge-Original':source,'X-AIEdge-Part':'proof'}
         headers,data=self._original_request('proof',deadline,row,offset=offset,headers=hdr)
@@ -637,7 +702,7 @@ class CompactCapture:
                 raise ValueError('original_proof_conflict')
         with self.store.connect() as db:
             db.execute('INSERT OR REPLACE INTO original_proofs VALUES(?,?,?)',(camera,seq,packet))
-        return len(packet)==length
+        return meta['captured_at'] if len(packet)==length else None
 
     def _receipt(self,row,deadline):
         camera=self.camera.origin
@@ -653,8 +718,11 @@ class CompactCapture:
         if done:return True
         if match and match[1:]!=(source,total,packet_sha):
             raise ValueError('original_exposure_conflict')
-        if not match and not self._proof(row,deadline):
-            return False
+        orphan_stamp = None
+        if not match:
+            orphan_stamp = self._proof(row,deadline)
+            if not orphan_stamp:
+                return False
         if digest(buf)!=source:
             raise ValueError('original_image_integrity')
         with Image.open(BytesIO(buf)) as im:
@@ -677,6 +745,8 @@ class CompactCapture:
                     db.execute('DELETE FROM retired_images WHERE sha256=?',(source,))
                 db.execute('INSERT INTO original_receipts VALUES(?,?,?,?,?,?,?)',
                            (camera,seq,frame,source,total,packet_sha,match[0] if match else None))
+        if orphan_stamp:
+            self.store.note_exposure(camera, orphan_stamp)
         return True
 
     def _acknowledge_saved(self,row,deadline):

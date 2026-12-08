@@ -23,6 +23,7 @@ struct LegacyCumulativeResolver {
 };
 template<class Observation,class Resolver>
 class FixedAnchorCumulative {
+    friend struct CheckpointCodec;
     Observation anchor{};
     Observation previous{};
     Resolver resolver;
