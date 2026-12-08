@@ -324,7 +324,7 @@ class MqttOutput:
         if self.output_mode!='reading':
             key+=(state['last_reset'],)
         if optical:
-            key+=(state['method'],state['minimum'],state['maximum'])
+            key+=(state['method'],state['event_id'],state['minimum'],state['maximum'])
         now=self.clock()
         if not math.isfinite(now):raise ValueError('invalid_publication_clock')
         refresh=(self.last_state_ack is None or now<self.last_state_ack or
