@@ -32,16 +32,34 @@ def lifts(measured, outer, turn):
         yield k, max(left, low + k * turn), min(right, high + k * turn)
 
 
-def seed(source, phase, options, turn, reason):
+def seed(source, phase, options, turn, reason, relative=False):
     paths = set()
-    for band in options:
+    # The fine dial supplies an origin for change even when the absolute
+    # register is unknown. Its integer turn offset remains unconstrained.
+    for band in options or [phase]:
         for k, lo, hi in lifts(phase, band, turn):
             paths.add((k, lo, hi, lo, hi))
     if not paths or len(paths) > MAX_BRANCHES:
         return None
     return dict(start=source, head=source, center=str(sum(phase)/2), reason=reason,
                 paths=[list(map(str, p)) for p in sorted(paths)], amount=None,
-                minimum='0', published_value='0')
+                minimum='0', published_value='0', relative=relative or not options)
+
+
+def prior_paths(track, options, limit, turn):
+    """Translate relative origins to every absolute offset allowed by the first register fix."""
+    paths = [tuple(map(number, p)) for p in track['paths']]
+    if not track.get('relative') or not options:
+        return paths
+    aligned = set()
+    for origin, first, last, left, right in paths:
+        for band in options:
+            for shift, _, _ in lifts((left, right + limit), band, turn):
+                offset = shift * turn
+                aligned.add((origin + shift, first + offset, last + offset, left + offset, right + offset))
+                if len(aligned) > MAX_BRANCHES:
+                    raise OverflowError('observed_turn_limit')
+    return aligned
 
 
 def advance(track, source, phase, options, turn, rate, reason=None):
@@ -57,9 +75,9 @@ def advance(track, source, phase, options, turn, rate, reason=None):
     limit = rate * (source['monotonic_us'] - prior['monotonic_us']) / 1000000
     paths = set()
     turns = set()
+    relative = bool(track.get('relative') and not options)
     try:
-        for path in track['paths']:
-            origin, first, last, left, right = map(number, path)
+        for origin, first, last, left, right in prior_paths(track, options, limit, turn):
             for k, lo, hi in lifts(phase, (left, right + limit), turn):
                 for a, b in options or [(lo, hi)]:
                     bottom, top = max(a, lo), min(b, hi)
@@ -76,7 +94,7 @@ def advance(track, source, phase, options, turn, rate, reason=None):
         # The unknown crossing contributes nothing to the next observed interval.
         # All surviving endpoint aliases remain available for the next photo.
         ends = merge((a, b) for _, _, _, a, b in paths)
-        return seed(source, phase, ends, turn, 'ambiguous_turn_count')
+        return seed(source, phase, ends, turn, 'ambiguous_turn_count', relative=relative)
     # Endpoint error is applied once to each endpoint, independent of sample count.
     # Previously supported lower bounds still constrain the nondecreasing total.
     floor = number(track['minimum'])
@@ -86,7 +104,7 @@ def advance(track, source, phase, options, turn, rate, reason=None):
     if not bands:
         return seed(source, phase, options, turn, 'inconsistent_observations')
     current = dict(track, head=source, paths=[list(map(str, p)) for p in sorted(paths)],
-                   minimum=str(bands[0][0]), amount=None)
+                   minimum=str(bands[0][0]), amount=None, relative=relative)
     center_delta = sum(phase)/2 - number(track['center']) + turns.pop() * turn
     published = number(track['published_value'])
     candidates = [min(b, max(a, published, center_delta)) for a,b in bands if published <= b]
@@ -292,29 +310,44 @@ class ObservedGas:
         return output if last == event else None
 
     def pending(self, snapshot, max_age, now):
-        prior = self.last
-        if not snapshot.get('_observed_publication_pending') or not prior or not prior['output']:
-            return None
-        src = prior['cursor']
+        """Use the latest completed observation at its own timestamp while recognition catches up."""
         latest = snapshot.get('_timing_event_id')
-        if (snapshot.get('_publication_segment_id') != prior['segment'] or type(latest) is not int
-                or not src['event_id'] <= latest <= src['event_id'] + 1
-                or not 0 <= (now - datetime.fromisoformat(src['captured_at'])).total_seconds() <= max_age):
-            return None
-        from reading_format import validate
-        if validate(snapshot['format'])[1] != src['format_id'] or self.originals.recognition.observation_context != src['context_id']:
+        segment = snapshot.get('_publication_segment_id')
+        if not snapshot.get('_observed_publication_pending') or type(latest) is not int or not segment:
             return None
         with self.originals.store.connect() as db:
-            row = db.execute('SELECT e.camera,k.clock_id,f.sha256,f.captured_at FROM capture_events e JOIN frames f '
-                             'USING(camera,frame_id) JOIN capture_clocks k USING(camera,frame_id) WHERE e.event_id=?',
-                             (latest,)).fetchone()
-            frame = snapshot.get('latest') or {}
-            if row != (src['camera'],src['clock_id'],frame.get('sha256'),frame.get('captured_at')):
+            db.execute('BEGIN')
+            completed = db.execute('SELECT event_id,result FROM consumption_records JOIN consumption_active USING(segment_id) '
+                                   'WHERE segment_id=? AND event_id<=? ORDER BY event_id DESC LIMIT 1',
+                                   (segment, latest)).fetchone()
+            if not completed or latest - completed[0] >= PAGE:
                 return None
-            if db.execute('SELECT 1 FROM consumption_accepted_full_observations WHERE segment_id=? LIMIT 1',
-                          (prior['segment'],)).fetchone():
+            event, encoded = completed
+            record = json.loads(encoded)
+            if record.get('event_id') != event or record.get('reason') not in (CONFLICT, PARTIAL):
                 return None
             if db.execute('SELECT 1 FROM capture_failure_boundaries WHERE after_event_id BETWEEN ? AND ? LIMIT 1',
-                          (src['event_id'], latest)).fetchone():
+                          (event, latest)).fetchone():
                 return None
-        return prior['output']
+            rows = db.execute('SELECT e.event_id,e.camera,k.clock_id,k.monotonic_us,f.captured_at,f.sha256 '
+                              'FROM capture_events e JOIN frames f USING(camera,frame_id) JOIN capture_clocks k '
+                              'USING(camera,frame_id) WHERE e.event_id BETWEEN ? AND ? ORDER BY e.event_id',
+                              (event, latest)).fetchall()
+        if len(rows) != latest - event + 1:
+            return None
+        keys = ('event_id', 'camera', 'clock_id', 'monotonic_us', 'captured_at', 'source_sha256')
+        first, *later = (dict(zip(keys, values)) for values in rows)
+        source = record.get('event_observation') or {}
+        if any(source.get(k) != first[k] for k in keys):
+            return None
+        head = first
+        for next_photo in later:
+            if interval(head, next_photo)['state'] != 'continuous':
+                return None
+            head = next_photo
+        frame = snapshot.get('latest') or {}
+        if (head['captured_at'],head['source_sha256']) != (frame.get('captured_at'),frame.get('sha256')):
+            return None
+        return self.state(dict(format=snapshot['format'],consumption=record,_timing_event_id=event,
+                               _publication_segment_id=segment,
+                               latest=dict(captured_at=first['captured_at'],sha256=first['source_sha256'])),max_age,now)

@@ -1,3 +1,8 @@
+## 0.2.0-dev175
+
+- Start measuring relative usage at the first supported fine-dial position. When a full photo establishes the register position, retain every compatible turn offset and the usage already measured. A capture break or ambiguous turn still starts a fresh interval.
+- While recognition is processing newer captures, publish the latest completed observation with its original timestamp if it is fresh and every intervening capture is continuous.
+
 ## 0.2.0-dev174
 
 - Recover observed gas consumption from calibrated photos and intervening fine-dial observations when their relative turn count is unique. Start a new observed interval after an ambiguous step or capture failure.

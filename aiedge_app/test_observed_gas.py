@@ -55,6 +55,33 @@ class RelativeTurns(unittest.TestCase):
             track=self.step(track,e,(e-1)*10,'2')
         self.assertEqual(list(map(D,track['amount'])),[D(0),D(0),D('.1')])
 
+    def test_relative_rollover_and_later_absolute_aliases_keep_interval(self):
+        track = self.step(None,1,0,'4.8')
+        self.assertTrue(track['relative'])
+        self.assertIsNone(track['amount'])
+        track = self.step(track,2,10,'.2')
+        self.assertEqual(list(map(D,track['amount'])),[D('.4'),D('.3'),D('.5')])
+        track = self.step(track,3,20,'.6',[self.phase('105.6'),self.phase('110.6')])
+        self.assertFalse(track['relative'])
+        self.assertEqual(track['start']['event_id'],1)
+        self.assertEqual(len(track['paths']),2)
+        self.assertEqual(list(map(D,track['amount'])),[D('.8'),D('.7'),D('.9')])
+        track = self.step(track,4,30,'.9',[self.phase('105.9')])
+        self.assertEqual(len(track['paths']),1)
+        self.assertEqual(D(track['amount'][0]),D('1.1'))
+
+    def test_stationary_relative_dial_and_ambiguous_extra_turn(self):
+        track = self.step(None,1,0,'1')
+        track = self.step(track,2,10,'1')
+        self.assertEqual(list(map(D,track['amount'])),[D('0'),D('0'),D('.1')])
+        track = self.step(track,3,22,'1.1')
+        self.assertTrue(track['relative'])
+        self.assertEqual(track['reason'],'ambiguous_turn_count')
+        self.assertIsNone(track['amount'])
+        track = self.step(track,4,32,'1.2',[self.phase('201.2')])
+        self.assertEqual(track['start']['event_id'],3)
+        self.assertEqual(D(track['amount'][0]),D('.1'))
+
     def test_queued_jpeg_cannot_invent_a_turn_between_two_parked_crops(self):
         src=self.source(2,10)
         full=dict(state='estimated',event_observation=src,
@@ -73,7 +100,9 @@ class RelativeTurns(unittest.TestCase):
         seed = self.step(None,1,0,'1',[self.phase('101')])
         for source in (self.source(3,10),dict(self.source(2,10),clock_id='changed'),
                        dict(self.source(2,10),captured_at=self.source(2,20)['captured_at'])):
-            self.assertIsNone(advance(seed,source,self.phase('1.2'),[],D(5),D('.47')))
+            resumed=advance(seed,source,self.phase('1.2'),[],D(5),D('.47'))
+            self.assertIsNone(resumed['amount'])
+            self.assertEqual(resumed['start'],source)
         track = self.step(seed,2,10,'1.2',[self.phase('101.2')],'capture_failure')
         self.assertIsNone(track['amount'])
         self.assertEqual(track['start']['event_id'],2)
@@ -89,6 +118,7 @@ class RelativeTurns(unittest.TestCase):
                 db.execute('CREATE TABLE consumption_active(segment_id TEXT)')
                 db.execute('CREATE TABLE consumption_segments(segment_id TEXT,format_id TEXT,first_event INTEGER)')
                 db.execute('CREATE TABLE consumption_accepted_full_observations(segment_id TEXT)')
+                db.execute('CREATE TABLE consumption_records(segment_id TEXT,event_id INTEGER,result TEXT)')
                 db.execute('CREATE TABLE event_recognition_bindings(event_id INTEGER,pipeline TEXT,context TEXT,source_sha TEXT,request_sha TEXT)')
                 db.execute('INSERT INTO consumption_active VALUES(?)',(self.segment,))
                 db.execute('INSERT INTO consumption_segments VALUES(?,?,1)',(self.segment,self.fmt))
@@ -117,14 +147,32 @@ class RelativeTurns(unittest.TestCase):
                 self.assertIsNone(state(pub,1))
                 self.assertEqual(state(pub,3)['value'],.2)
                 self.assertIsNone(state(pub,4))
-                self.assertIsNone(state(pub,5))
+                self.assertEqual(state(pub,5)['value'],.1)
                 self.assertFalse(pub.state(snap(6),1,self.start+timedelta(seconds=70)))
                 result=state(pub,6)
-                self.assertEqual((result['anchor_event_id'],result['value']), (5,.1))
+                self.assertEqual((result['anchor_event_id'],result['value']), (4,.2))
                 self.assertEqual(result['unresolved_gap'],dict(reason='capture_failure',first_event=4,delta=None))
                 self.assertEqual(state(ObservedGas(originals,checkpoint),6),result)
                 self.assertIsNone(state(pub,5))
                 pending=dict(snap(6),consumption=None,_observed_publication_pending=True)
+                delayed=ObservedGas(originals,Path(tmp)/'delayed.sqlite')
+                with store.connect() as db:
+                    db.execute('INSERT INTO consumption_records VALUES(?,?,?)',(self.segment,2,json.dumps(snap(2)['consumption'])))
+                self.assertIsNone(delayed.state(pending,90,self.start+timedelta(seconds=61)))
+                with store.connect() as db:
+                    db.execute('INSERT INTO consumption_records VALUES(?,?,?)',(self.segment,5,json.dumps(snap(5)['consumption'])))
+                resumed=delayed.state(pending,90,self.start+timedelta(seconds=61))
+                self.assertEqual((resumed['event_id'],resumed['value'],resumed['captured_at']),
+                                 (5,.1,sources[5]['captured_at']))
+                self.assertIsNone(delayed.state(pending,10,self.start+timedelta(seconds=61)))
+                self.assertIsNone(delayed.state(dict(pending,latest=snap(3)['latest']),90,self.start+timedelta(seconds=61)))
+                with store.connect() as db:
+                    db.execute("UPDATE capture_clocks SET clock_id='changed' WHERE frame_id='6'")
+                self.assertIsNone(delayed.state(pending,90,self.start+timedelta(seconds=61)))
+                with store.connect() as db:
+                    db.execute("UPDATE capture_clocks SET clock_id='clock' WHERE frame_id='6'")
+                with store.connect() as db:
+                    db.execute('INSERT INTO consumption_records VALUES(?,?,?)',(self.segment,6,json.dumps(snap(6)['consumption'])))
                 self.assertEqual(pub.state(pending,90,self.start+timedelta(seconds=61)),result)
                 self.assertIsNone(pub.state(dict(pending,_observed_publication_pending=False),90))
                 with store.connect() as db:
