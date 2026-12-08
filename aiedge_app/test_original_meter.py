@@ -72,7 +72,7 @@ class OriginalMeterTests(unittest.TestCase):
             db.execute('INSERT INTO capture_clocks VALUES(?,?,?,?)',('meter',str(event),clock,src['monotonic_us']))
         (self.store.root/'images'/(digest+'.jpg')).write_bytes(data)
 
-    def phases(self, db, first, last, doc, src, *, same_clock=True):
+    def phases(self, db, first, last, doc, src, *, same_clock=True, **options):
         return {i:v for i,v in self.samples.items() if first<=i<=last
                 and (not same_clock or v[0]['clock_id']==src['clock_id'])}
 
@@ -146,6 +146,39 @@ class OriginalMeterTests(unittest.TestCase):
             preserve(self.store,self.rec,faces,self.doc,digest,self.store.image(digest))
         with self.store.connect() as db:
             self.assertEqual(db.execute('SELECT COUNT(*) FROM original_dial_evidence').fetchone(),(0,))
+
+    def test_confirm_held_register_requires_one_reachable_turn_from_two_distinct_photos(self):
+        meter = self.pub.originals
+        first, second = (self.samples[i][0] for i in (2,3))
+        track = {'display': {'event_id':1, 'value_ft3':'100', 'measured_at':self.samples[1][0]['captured_at']}}
+        options = [(Decimal(n),Decimal(n)+Decimal('.1')) for n in (101,106)]
+        def prove(previous, current, result):
+            meter.confirmation_photo = None
+            self.assertIsNone(meter.confirm(track, first, previous, self.doc, Decimal('.25')))
+            with patch('register_replay.page',side_effect=lambda db,doc,p,band,*_: [(current,band)]):
+                return meter.confirm(track, current, result, self.doc, Decimal('.25'))
+        self.assertEqual(prove(options,second,options[:1])['source'],second)
+        self.assertIsNone(prove(options,second,options))
+        self.assertIsNone(prove(options,second,options[1:]))  # 6 ft³ exceeds the 20-second allowance
+        self.assertIsNone(prove(options,dict(second,source_sha256=first['source_sha256']),options[:1]))
+        self.assertIsNone(prove(options,dict(second,clock_id='other'),options[:1]))
+
+    def test_held_publisher_reanchors_from_new_segment_and_retains_outage(self):
+        with closing(sqlite3.connect(self.checkpoint)) as db, db:
+            record = json.loads(db.execute('SELECT record FROM nominal_register').fetchone()[0])
+            record['absolute_motion']['needs_confirmation'] = True
+            db.execute('UPDATE nominal_register SET record=?',(json.dumps(record),))
+        self.receipt(2)
+        self.receipt(3)
+        def full(doc, src, measured):
+            # Independently decoded full photos, in the new segment after event 1.
+            return [(Decimal(100)+lo, Decimal(100)+hi) for lo,hi in [measured]]
+        with patch.object(self.pub.originals,'read_bands',full), patch('register_replay.phases',self.phases):
+            shown = self.publish()
+        self.assertEqual((shown['anchor_event_id'],shown['event_id']), (3,4))
+        self.assertEqual(Decimal(shown['value_ft3']),Decimal('100.29'))
+        with self.store.connect() as db:
+            self.assertEqual(db.execute('SELECT * FROM consumption_segment_links').fetchall(),[(2,None)])
 
     def test_retry_of_empty_evidence_requires_the_same_original_observations(self):
         import original_dials

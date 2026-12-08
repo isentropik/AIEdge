@@ -2,6 +2,7 @@
 'use strict';
 const $=id=>document.getElementById(id);
 const captureErrors={
+ capture_database_wait:'Capture is waiting for the local database. It will save the gap and resume when the database is ready.',
  capture_database_retry:'The capture database was temporarily unavailable. The missed photo is recorded as a gap. Capture will try the next scheduled slot.',
  OperationalError:'Capture paused after a local database error. The last confirmed photo is shown.',
  transfer_context_changed:'Capture paused. Recovery settings or software changed after a photo transfer was interrupted. Review the gap to resume capture.',

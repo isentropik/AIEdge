@@ -123,6 +123,36 @@ class AbsoluteMotionTests(unittest.TestCase):
         self.assertLess(D(new["outer"][0]), D(new["level"]))
         self.assertNotIn("delta", new["display"])
 
+    def test_utc_adjustment_requires_one_turn_assignment_and_intact_ledger(self):
+        new = source(2, captured_at=(DAY + timedelta(seconds=19.54)).isoformat())
+        rows = {1: (self.one, phase("4.64")), 2: (new, phase("4.76"))}
+        self.assertEqual(self.track(self.t, new, rows)["source"], new)
+        self.assertIsNone(motion.register_step_limit(self.one, new, phase("4.64"),
+                                                    phase("4.6"), D(5), D(".52")))
+        backwards = dict(new, captured_at=self.one["captured_at"])
+        self.assertIsNone(motion.register_step_limit(self.one, backwards, phase("4.64"),
+                                                    phase("4.76"), D(5), D(".2")))
+        self.store.db.execute("insert into capture_failure_boundaries values(1)")
+        self.assertEqual(self.track(self.t, new, rows), self.t)
+
+    def test_paired_register_intersects_periodic_slow_dial_without_moving_nominal(self):
+        doc = dict(DOC, dials=[{"value_per_revolution": 1000}, *DOC["dials"]])
+        track = dict(self.t, confirming_predecessor=source(0), outer=["439.6","1440"])
+        new = source(2)
+        rows = {1:(self.one, phase("4.64")), 2:(new, phase("4.66"))}
+        def project(slow):
+            def read(*args, slow_phases, **kwargs):
+                slow_phases[2] = slow
+                return rows
+            with patch.object(motion, "phases", read):
+                return motion.update(track, self.store, {"format":doc},new,None,0)
+        agreed = project((D(435),D(445)))
+        self.assertEqual(agreed["level"], self.t["level"])
+        self.assertGreater(D(agreed["outer"][1]), 1439)  # both feasible turns survive
+        unknown = project((D(550),D(570)))
+        self.assertEqual(unknown["level"], agreed["level"])
+        self.assertEqual(unknown["outer"], motion.advance(track,new,rows[2][1],D(5),D(2),None)["outer"])
+
     def test_agreeing_dials_only_reanchor_across_a_break_with_reachable_bounds(self):
         two = source(2)
         rows = {1: (self.one, phase("4.64")), 2: (two, phase(".10"))}

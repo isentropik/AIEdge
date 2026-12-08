@@ -230,7 +230,7 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(collector.last_error['phase'],'capture_admission')
         self.assertEqual((camera.calls,collector.recovery_status()['state']),(1,'waiting_for_next_slot'))
         boundary=self.rows('capture_failure_boundaries')
-        self.assertEqual([r[1:] for r in boundary],[(1,'OperationalError','unknown')])
+        self.assertEqual([r[1:] for r in boundary],[(1,'capture_database_busy','unknown')])
         collector.once()
         self.assertEqual((camera.calls,collector.recovery_status()['state']),(2,'ready'))
         self.assertEqual(self.rows('capture_failure_boundaries'),boundary)
@@ -238,7 +238,7 @@ class RecoveryTests(unittest.TestCase):
 
     def test_database_conflict_cannot_repeat_an_ambiguous_photo(self):
         import sqlite3
-        for case in ('pending','after_request','boundary_write','second_failure','io_error'):
+        for case in ('pending','after_request','io_error'):
             with self.subTest(case=case),tempfile.TemporaryDirectory() as directory:
                 store=Store(directory);camera=FakeCamera([True,True])
                 collector=Collector(store,camera,10)
@@ -249,15 +249,65 @@ class RecoveryTests(unittest.TestCase):
                     camera.results=iter([error])
                     collector.once()
                 else:
-                    with patch('capture_recovery.begin',side_effect=error):
-                        if case=='boundary_write':
-                            with patch.object(store,'fail',side_effect=error):collector.once()
-                        else:
-                            collector.once()
-                            if case=='second_failure':collector.once()
+                    with patch('capture_recovery.begin',side_effect=error):collector.once()
                 self.assertTrue(collector.stop.is_set())
                 collector.once()
                 self.assertEqual(camera.calls,int(case=='after_request'))
+
+    def test_writer_locked_through_admission_and_gap_commit(self):
+        from contextlib import contextmanager
+        camera=FakeCamera([True,True,True])
+        collector=Collector(self.store,camera,10)
+        collector.once()
+        connect=self.store.connect
+        @contextmanager
+        def short_wait():
+            with connect() as db:
+                db.execute('PRAGMA busy_timeout=1')
+                yield db
+        with connect() as writer,patch.object(self.store,'connect',short_wait):
+            writer.execute('BEGIN IMMEDIATE')
+            collector.once()
+            self.assertEqual(collector.last_error['error'],'capture_database_wait')
+            marker=collector.database_gap_file.read_bytes()
+            for _ in range(3):collector.once()
+            self.assertEqual(camera.calls,1)
+            self.assertEqual(self.rows('capture_failure_boundaries'),[])
+            self.assertEqual(collector.database_gap_file.read_bytes(),marker)
+        restarted=Collector(self.store,camera,10)
+        restarted.once()
+        self.assertEqual((camera.calls,restarted.recovery_state),(2,'ready'))
+        self.assertEqual([r[1:] for r in self.rows('capture_failure_boundaries')],[(1,'capture_database_busy','unknown')])
+        self.assertFalse(restarted.database_gap_file.exists())
+        # An old marker cannot be applied to a later photo.
+        restarted.database_gap_file.write_bytes(marker)
+        replaced=Collector(self.store,camera,10)
+        replaced.once()
+        self.assertTrue(replaced.stop.is_set())
+        self.assertEqual(camera.calls,2)
+
+    def test_restart_after_gap_commit_records_each_outage_once(self):
+        from durable_file import replace_json
+        camera=FakeCamera([True,True])
+        collector=Collector(self.store,camera,10)
+        collector.once()
+        stamp=datetime.now(timezone.utc).isoformat()
+        replace_json(collector.database_gap_file,stamp)
+        with self.store.connect() as db:
+            recovery.record_schedule_gap(db,1,stamp,'capture_database_busy')
+        Collector(self.store,camera,10).once()
+        self.assertEqual(camera.calls,2)
+        self.assertEqual(len(self.rows('capture_failure_boundaries')),1)
+        self.assertFalse(collector.database_gap_file.exists())
+
+    def test_startup_preserves_previously_unrecorded_outage(self):
+        camera=FakeCamera([True,True])
+        Collector(self.store,camera,10).once()
+        with self.store.connect() as db:
+            cutoff=(datetime.now(timezone.utc)-timedelta(hours=2)).isoformat()
+            db.execute("UPDATE frames SET received_at=?",(cutoff,))
+        Collector(self.store,camera,10).once()
+        self.assertEqual([r[1:] for r in self.rows('capture_failure_boundaries')],[(1,'capture_schedule_interrupted','unknown')])
     def test_outcome_commit_failure_after_saved_photo_holds_and_preserves_photo(self):
         c=FakeCamera([True,True]);worker=Collector(self.store,c,6)
         with patch('capture_recovery.finish',side_effect=OSError('disk full')):worker.once()

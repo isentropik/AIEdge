@@ -1,11 +1,12 @@
 """Recover meter position from a receipted original at its own capture time."""
 
+from datetime import datetime
 from decimal import Decimal
 import json
 
 from absolute_motion import elapsed_seconds, start, update
 from compact_capture import evidence, saved_result
-from daily_constraints import number, supported
+from daily_constraints import merge, number, supported
 from dial_travel import advance_band, phases
 from event_observation_read import read_batch
 from event_selection import digest
@@ -22,6 +23,9 @@ class OriginalMeter:
         self.photo_register = photo_register
         self.page = None
         self.after = 0
+        self.confirmation_photo = None
+        self.prior_segment_reader = None
+        self.try_prior_segment = True
 
     def completed(self, snapshot, now, max_age):
         """Identify a completed absolute-meter input at its own exposure time."""
@@ -113,6 +117,7 @@ class OriginalMeter:
             key = (head['camera'], head['clock_id'], head['context_id'], head['format_id'], segment, first)
             if key != self.page:
                 self.page, self.after = key, first - 1
+                self.confirmation_photo = None
             rows = db.execute('''
                 SELECT r.event_id, r.sha FROM original_receipts r
                 JOIN capture_events e ON e.event_id=r.event_id AND e.camera=r.camera AND e.frame_id=r.frame
@@ -155,13 +160,72 @@ class OriginalMeter:
         except (OSError, ValueError, TypeError, IndexError, KeyError, ArithmeticError):
             return []
 
+    def confirm(self, track, source, options, doc, rate):
+        """Recover a held nominal only when two full exposures select one turn."""
+        from register_replay import PAGE, page
+        old = self.confirmation_photo
+        self.confirmation_photo = (source, options)
+        if not old:
+            return None
+        previous, bands = old
+        distance = source['event_id'] - previous['event_id']
+        if not 0 < distance <= PAGE or previous['source_sha256'] == source['source_sha256']:
+            return None
+        if any(source[k] != previous[k] for k in ('camera', 'format_id', 'clock_id', 'context_id')):
+            return None
+        # Propagate each starting turn separately. A gap between two disjoint
+        # alternatives must never become admissible just by taking their hull.
+        if len(bands) > 8:
+            return None
+        reached = []
+        with self.store.connect() as db:
+            for band in bands:
+                path = page(db, doc, previous, band, source['event_id'], rate, {})
+                if len(path) == distance and path[-1][0] == source:
+                    reached.append(path[-1][1])
+        agreed = supported(options, merge(reached), 0, 0)
+        if len(agreed) != 1:
+            return None
+        display = track['display']
+        elapsed = number((datetime.fromisoformat(source['captured_at'])
+                          - datetime.fromisoformat(display['measured_at'])).total_seconds())
+        if elapsed <= 0:
+            return None
+        floor = number(display['value_ft3'])
+        anchor = start(source, agreed, floor, previous=floor, limit=rate * elapsed)
+        if anchor:
+            anchor['confirming_predecessor'] = previous
+        return anchor
+
     def recover(self, track, record, legacy, snapshot, head, *, rate=None):
         doc = snapshot['format']
-        state = record.get('state') or {}
-        after = max(state.get('event_id', 0), legacy.get('event_id', 0),
-                    track['source']['event_id'] if track else 0)
         rate = number(doc['maximum_rate_per_second']) if rate is None else rate
-        for source, phase in self.candidates(doc, head, snapshot['_publication_segment_id'], after):
+        segment = snapshot['_publication_segment_id']
+        if (track and track.get('needs_confirmation')
+                and track['display']['event_id'] < track['source']['event_id'] < head['event_id']
+                and all(track['source'][k] == head[k] for k in ('camera', 'format_id', 'context_id'))):
+            old = track['source']
+            with self.store.connect() as db:
+                row = db.execute('SELECT segment_id FROM consumption_records WHERE event_id=?',
+                                 (old['event_id'],)).fetchone()
+            if row and row[0] != segment:
+                # After an outage, alternate the two segment scans within the usual
+                # four-original budget. Historical recovery retains its own timestamp.
+                self.try_prior_segment = not self.try_prior_segment
+                if not self.try_prior_segment:
+                    if self.prior_segment_reader is None:
+                        self.prior_segment_reader = OriginalMeter(self.store, self.recognition, self.photo_register)
+                    return self.prior_segment_reader._recover_segment(track, record, legacy, snapshot,
+                                                                      old, row[0], rate)
+        return self._recover_segment(track, record, legacy, snapshot, head, segment, rate)
+
+    def _recover_segment(self, track, record, legacy, snapshot, head, segment, rate):
+        doc = snapshot['format']
+        state = record.get('state') or {}
+        held = bool(track and track.get('needs_confirmation'))
+        checkpoint = track['display' if held else 'source']['event_id'] if track else 0
+        after = max(state.get('event_id', 0), legacy.get('event_id', 0), checkpoint)
+        for source, phase in self.candidates(doc, head, segment, after):
             options = self.read_bands(doc, source, phase)
             if not options:
                 continue
@@ -184,7 +248,11 @@ class OriginalMeter:
                 options = [(max(lo, floor), hi) for lo, hi in options if hi >= floor]
             if not options:
                 continue
-            if track:
+            if held:
+                anchor = self.confirm(track, source, options, doc, rate)
+                if not anchor:
+                    continue
+            elif track:
                 anchor = update(track, self.store, snapshot, source, options, floor, rate=rate)
                 if anchor['source'] != source or anchor.get('needs_confirmation'):
                     continue
