@@ -172,13 +172,47 @@ class OriginalMeterTests(unittest.TestCase):
         self.receipt(3)
         def full(doc, src, measured):
             # Independently decoded full photos, in the new segment after event 1.
-            return [(Decimal(100)+lo, Decimal(100)+hi) for lo,hi in [measured]]
-        with patch.object(self.pub.originals,'read_bands',full), patch('register_replay.phases',self.phases):
+            return [(Decimal(100)+lo, Decimal(100)+hi) for lo,hi in [measured]], None
+        with patch.object(self.pub.originals,'read_measurement',full), patch('register_replay.phases',self.phases):
             shown = self.publish()
         self.assertEqual((shown['anchor_event_id'],shown['event_id']), (3,4))
         self.assertEqual(Decimal(shown['value_ft3']),Decimal('100.29'))
         with self.store.connect() as db:
             self.assertEqual(db.execute('SELECT * FROM consumption_segment_links').fetchall(),[(2,None)])
+
+    def test_receipted_photo_center_selects_the_same_turn_after_a_break(self):
+        self.receipt(4)
+        finding = dict(bands_ft3=[['100.29','100.31'],['105.29','105.31']], photo_center_ft3=105.2)
+        with patch('original_dials.measure',return_value=finding):
+            shown = self.publish()
+        self.assertEqual(shown['event_id'],4)
+        self.assertEqual(shown['anchor_event_id'],4)
+        self.assertGreaterEqual(Decimal(shown['value_ft3']),105)
+        self.assertLess(Decimal(shown['lower_ft3']),101)
+        self.assertGreater(Decimal(shown['upper_ft3']),105)
+        with self.store.connect() as db:
+            self.assertEqual(db.execute('SELECT * FROM consumption_segment_links').fetchall(),[(2,None)])
+
+    def test_photo_bounds_apply_only_to_the_matching_contiguous_meter(self):
+        self.receipt(2)
+        src = self.samples[4][0]
+        bounds = [(Decimal('100'), Decimal('100.04')), (Decimal('105'), Decimal('105.04'))]
+        track = absolute_motion.start(src, [(Decimal('100.29'), Decimal('100.31'))], Decimal(0))
+        track['anchor'] = self.samples[2][0]
+        track['outer'] = ['95','150']
+        rate = Decimal('.25')
+        meter = self.pub.originals
+        with patch.object(meter, 'read_bands', return_value=bounds) as reader, patch('register_replay.phases',self.phases):
+            current = meter.constrain_display(self.doc,track,rate)
+            self.assertEqual(current['display']['bounds_photo_event_id'],2)
+            self.assertEqual(current['display']['value_ft3'],track['display']['value_ft3'])
+            self.assertGreaterEqual(Decimal(current['outer'][0]),100)
+            self.assertLess(Decimal(current['outer'][1]),110)
+            with self.store.connect() as db:
+                failed = db.execute('INSERT INTO failures VALUES(?,?)',(src['captured_at'],'camera_timeout')).lastrowid
+                db.execute('INSERT INTO capture_failure_boundaries VALUES(?,?,?,?)',(failed,3,'camera_timeout','unknown'))
+            self.assertEqual(meter.constrain_display(self.doc,track,rate),track)
+            self.assertEqual(reader.call_count,1)
 
     def test_retry_of_empty_evidence_requires_the_same_original_observations(self):
         import original_dials

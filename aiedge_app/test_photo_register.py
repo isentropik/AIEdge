@@ -15,7 +15,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from nominal_register import AbsolutePublisher, photo_projection
-from photo_register import bracketed_tip, covered_upper_tip, dark_stroke, hundreds, PhotoRegister
+from photo_register import bracketed_tip, covered_upper_tip, dark_stroke, hundreds, indexed_upper_footprint, PhotoRegister
 from reading_format import validate
 from test_reading_format import document
 
@@ -54,6 +54,32 @@ def dial_faces(upper=0.43, lower=4.43):
 
 
 class FaceTests(unittest.TestCase):
+    def test_inner_tip_needs_a_unique_pointer_and_three_stationary_printed_marks(self):
+        y, x = np.indices((480,640))
+        radius = np.hypot(x-320, y-240)/75
+        angle = np.arctan2(x-320, 240-y)*5/np.pi
+        item = dict(direction='cw', landmarks=dict(needle_pivot=[320,240],
+                    rim_points=[[320,165],[395,240],[320,315],[245,240]]))
+        marks = (radius > 1) & (radius < 1.15) & (abs((angle+.5) % 1-.5) < .05)
+        reference = np.where(marks, 25., 220.)
+        def needle(position):
+            return (radius > .72) & (radius < .97) & (abs((angle-position+5) % 10-5) < .13)
+        for position in (.065, -.065):
+            image = np.where(needle(position), 20., reference)
+            middle, width = indexed_upper_footprint(image, reference-image, item, .1)
+            offset = (middle+5) % 10-5
+            self.assertLess(abs(offset-position), .02)
+            self.assertLess(abs(offset), width)
+            self.assertLess(width, .18)
+            self.assertIsNone(indexed_upper_footprint(image, image-image, item, .1))
+            competing = np.where(needle(3), 20., image)
+            self.assertIsNone(indexed_upper_footprint(competing, reference-competing, item, .1))
+            for mark in (-1,0,1):
+                erased = np.where(marks & (abs(angle-mark) < .2), 220., image)
+                self.assertIsNone(indexed_upper_footprint(erased, reference-erased, item, .1))
+            missing_neighbor = np.where(marks & (abs(angle+1) < .2), 220., reference)
+            self.assertIsNone(indexed_upper_footprint(image, missing_neighbor-image, item, .1))
+
     def test_upper_shaft_conflict_requires_a_corroborated_printed_tip_on_each_face(self):
         from unittest.mock import patch
         from decimal import Decimal

@@ -26,6 +26,7 @@ class OriginalMeter:
         self.confirmation_photo = None
         self.prior_segment_reader = None
         self.try_prior_segment = True
+        self.bounds_photo = None
 
     def completed(self, snapshot, now, max_age):
         """Identify a completed absolute-meter input at its own exposure time."""
@@ -118,7 +119,20 @@ class OriginalMeter:
             if key != self.page:
                 self.page, self.after = key, first - 1
                 self.confirmation_photo = None
-            rows = db.execute('''
+            rows = self.receipt_rows(db, doc, head, self.after)
+            # Rescan after reaching the end so an out-of-order receipt is discoverable.
+            self.after = rows[-1][0] if len(rows) == 4 else first - 1
+            candidates = []
+            for event, digest in rows:
+                sample = phases(db, event, event, doc, head).get(event)
+                if sample and sample[0]['source_sha256'] == digest and sample[0]['context_id'] == head['context_id']:
+                    candidates.append(sample)
+            return candidates
+
+    @staticmethod
+    def receipt_rows(db, doc, head, after, *, newest=False):
+        order = 'DESC LIMIT 1' if newest else 'ASC LIMIT 4'
+        return db.execute('''
                 SELECT r.event_id, r.sha FROM original_receipts r
                 JOIN capture_events e ON e.event_id=r.event_id AND e.camera=r.camera AND e.frame_id=r.frame
                 JOIN frames f ON f.camera=e.camera AND f.frame_id=e.frame_id AND f.sha256=r.sha AND f.bytes=r.size
@@ -129,19 +143,55 @@ class OriginalMeter:
                      OR EXISTS (SELECT 1 FROM original_dial_evidence d WHERE d.source_sha=r.sha
                                 AND d.format_id=? AND CASE WHEN json_valid(d.record)
                                   THEN json_array_length(d.record,'$.bands_ft3')>0 ELSE 0 END))
-                ORDER BY r.event_id LIMIT 4
-            ''', (head['camera'], self.after, head['event_id'], head['clock_id'], doc['pipeline_id'],
+                ORDER BY r.event_id ''' + order, (head['camera'], after, head['event_id'], head['clock_id'], doc['pipeline_id'],
                   head['format_id'])).fetchall()
-            # Rescan after reaching the end so an out-of-order receipt is discoverable.
-            self.after = rows[-1][0] if len(rows) == 4 else first - 1
-            candidates = []
-            for event, digest in rows:
-                sample = phases(db, event, event, doc, head).get(event)
-                if sample and sample[0]['source_sha256'] == digest and sample[0]['context_id'] == head['context_id']:
-                    candidates.append(sample)
-            return candidates
+
+    def constrain_display(self, doc, track, rate):
+        """Carry a recent verified photo's bounds forward through continuous observations."""
+        from register_replay import PAGE, page
+        from absolute_motion import measurement
+        head = track['source']
+        end = head['event_id']
+        first = max(track['anchor']['event_id'], end-PAGE)
+        with self.store.connect() as db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='original_receipts'").fetchone():
+                return track
+            rows = self.receipt_rows(db, doc, head, first-1, newest=True)
+            if not rows:
+                return track
+            event, digest = rows[0]
+            sample = phases(db,event,event,doc,head).get(event)
+        if not sample or sample[0]['source_sha256'] != digest or sample[0]['context_id'] != head['context_id']:
+            return track
+        source, phase = sample
+        if self.bounds_photo is None or self.bounds_photo[0] != source:
+            self.bounds_photo = source, self.read_bands(doc, source, phase)
+        options = self.bounds_photo[1]
+        if not options:
+            return track
+        level = number(track['level'])
+        bound = (options[0][0], options[-1][1])
+        if event < end:
+            with self.store.connect() as db:
+                reached = page(db, doc, source, bound, end, rate, {})
+            if not reached or reached[-1][0] != head:
+                return track
+            bound = reached[-1][1]
+        elif not any(lo <= level <= hi for lo,hi in options):
+            return track
+        lo, hi = map(number,track['outer'])
+        narrowed = max(lo,bound[0]), min(hi,bound[1])
+        if not narrowed[0] <= level <= narrowed[1] or narrowed == (lo,hi):
+            return track
+        result = dict(track, outer=list(map(str,narrowed)))
+        result['display'] = dict(track['display'], **measurement(result,head), bounds_photo_event_id=event)
+        return result
 
     def read_bands(self, doc, source, phase):
+        return self.read_measurement(doc, source, phase)[0]
+
+    def read_measurement(self, doc, source, phase):
+        """Keep the independently measured register center with this exposure's bands."""
         digest = source['source_sha256']
         try:
             try:
@@ -150,15 +200,17 @@ class OriginalMeter:
                 with self.store.connect() as db:
                     finding = original_dials.saved(db, digest, source['format_id'], doc['pipeline_id'])
                 if finding is None:
-                    return []
+                    return [], None
             else:
                 finding = original_dials.measure(self.recognition, self.photo_register, doc, digest, image)
             pairs = [tuple(map(number, pair)) for pair in finding['bands_ft3']]
             # The full JPEG and the separately encoded crop describe one exposure.
             turn = number(doc['dials'][-1]['value_per_revolution'])
-            return [band for pair in pairs if (band := advance_band(pair, phase, turn, 0))]
+            options = [band for pair in pairs if (band := advance_band(pair, phase, turn, 0))]
+            center = finding.get('photo_center_ft3')
+            return options, number(center) if center is not None and options else None
         except (OSError, ValueError, TypeError, IndexError, KeyError, ArithmeticError):
-            return []
+            return [], None
 
     def confirm(self, track, source, options, doc, rate):
         """Recover a held nominal only when two full exposures select one turn."""
@@ -226,7 +278,7 @@ class OriginalMeter:
         checkpoint = track['display' if held else 'source']['event_id'] if track else 0
         after = max(state.get('event_id', 0), legacy.get('event_id', 0), checkpoint)
         for source, phase in self.candidates(doc, head, segment, after):
-            options = self.read_bands(doc, source, phase)
+            options, center = self.read_measurement(doc, source, phase)
             if not options:
                 continue
             # A recovered photo must also be reachable from every existing
@@ -253,12 +305,12 @@ class OriginalMeter:
                 if not anchor:
                     continue
             elif track:
-                anchor = update(track, self.store, snapshot, source, options, floor, rate=rate)
+                anchor = update(track, self.store, snapshot, source, options, floor, center, rate=rate)
                 if anchor['source'] != source or anchor.get('needs_confirmation'):
                     continue
             else:
-                anchor = start(source, options, floor) if not checkpoints else start(
-                    source, options, floor, previous=floor, limit=options[-1][1] - floor)
+                anchor = start(source, options, floor, photo_center=center) if not checkpoints else start(
+                    source, options, floor, previous=floor, limit=options[-1][1] - floor, photo_center=center)
                 if not anchor:
                     continue
             return update(anchor, self.store, snapshot, head, None, floor, rate=rate)

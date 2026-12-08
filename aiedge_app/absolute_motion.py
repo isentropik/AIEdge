@@ -392,4 +392,6 @@ def project(prior, record, reason, snapshot, obs, daily, now, max_age, originals
         and not track.get("needs_confirmation")
         and matches_measurement(latest, src)
     )
+    if current and originals is not None:
+        track = originals.constrain_display(doc, track, rate)
     return track, current
