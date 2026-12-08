@@ -1,3 +1,17 @@
+## 0.2.0-dev173
+
+- Publish tracked gas consumption for HA Energy with the existing meter message. Start a fresh baseline after a break or stale reading and persist the counter across restarts. The meter and its historical readings remain available separately.
+
+## 0.2.0-dev172
+
+- Release confirmed, camera-queued originals to the background downloader at the next capture deadline. Check readiness before the next exposure. Count completed intervals without a photo and credit verified late originals at their exposure times.
+
+- Recover two remaining pieces of a stalled scheduled photo concurrently when the next capture is near. Verify the complete packet before committing it.
+- Continue partial daily usage from verified fine-dial movement while the relative tracker awaits a full anchor. Start a new movement interval after a failed capture.
+- Limit checkpoint invalidation to segments whose observations or opening boundary changed.
+
+- Save the accounting state with each verified photo. After a restart, validate that checkpoint and process subsequent photos while preserving unresolved capture gaps.
+
 ## 0.2.0-dev171
 
 - Recover the absolute meter when the 10,000 ft³ pointer overlaps a graduation. Check the visible tip against three printed marks and require the adjacent dial to corroborate the register position.

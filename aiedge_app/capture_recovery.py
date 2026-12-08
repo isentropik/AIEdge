@@ -83,7 +83,9 @@ class BodyTimeout(ValueError):
 
 def validate_transfer_evidence(value):
     if isinstance(value,dict) and value.get('stage')=='compact_body':
-        if (set(value)!={'stage','expected_bytes','received_bytes','expected_sha256'} or
+        fields = {'stage','expected_bytes','received_bytes','expected_sha256'}
+        if (set(value) not in (fields, fields | {'original_retained'}) or
+                ('original_retained' in value and value['original_retained'] is not True) or
                 type(value['expected_bytes']) is not int or not 5<=value['expected_bytes']<=32768 or
                 type(value['received_bytes']) is not int or not 0<=value['received_bytes']<value['expected_bytes'] or
                 not isinstance(value['expected_sha256'],str) or not re.fullmatch('[0-9a-f]{64}',value['expected_sha256'])):
@@ -577,8 +579,23 @@ def accept_continuation(db,first,context,request,camera_status,*,transfer_policy
     # this write transaction. Do not hash the same snapshot a second time.
     if review is None:review=continuation_review(db,first,context)
     if request['attempt_id']!=review['attempt_id'] or request['review_sha256']!=review['review_sha256']:raise ValueError('continuation_review_changed')
+    return _record_continuation(db,review,camera_status,request['approval_reference'])
+
+def accept_retained_original(db,first,context,ident,ready):
+    """Automatic recovery under BEGIN IMMEDIATE, after a fresh readiness check."""
+    from camera_status import validate
+    ready=validate(ready)
+    evidence,_=transfer_record(db,ident)
+    if evidence.get('original_retained') is not True or ready['state']!='ready':
+        raise ValueError('retained_original_not_ready')
+    if recoverable_timeout(db)!=ident:
+        raise ValueError('retained_original_recovery_conflict')
+    review=transfer_review(db,first,context,ident)
+    return _record_continuation(db,review,ready,transfer_policy_for(evidence))
+
+def _record_continuation(db,review,camera_status,approval_reference):
     table='storage_continuations' if continuation_binding(db,review['attempt_id'])['attempt'][6]=='storage_low_space' else 'capture_continuations'
-    db.execute('INSERT INTO '+table+' VALUES(?,?,?,?,?,?)',(review['attempt_id'],review['binding_sha256'],canonical(review),canonical(camera_status),request['approval_reference'],datetime.now(timezone.utc).isoformat()))
+    db.execute('INSERT INTO '+table+' VALUES(?,?,?,?,?,?)',(review['attempt_id'],review['binding_sha256'],canonical(review),canonical(camera_status),approval_reference,datetime.now(timezone.utc).isoformat()))
     return {'state':'gap_accepted','attempt_id':review['attempt_id'],'review_sha256':review['review_sha256'],'unknown_outcome_preserved':True,'gap_delta':None}
 
 

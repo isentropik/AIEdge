@@ -25,6 +25,44 @@ class TransferRecoveryTests(unittest.TestCase):
     def rows(self,table):
         with self.store.connect() as db:return db.execute('SELECT * FROM '+table+' ORDER BY rowid').fetchall()
     def failed(self):self.worker.once();self.worker.once()
+    def test_confirmed_original_uses_next_ready_probe_for_one_fresh_capture(self):
+        evidence=dict(stage='compact_body',expected_bytes=128,received_bytes=16,
+                      expected_sha256='b'*64,original_retained=True)
+        self.camera.results=iter([True,r.BodyTimeout(evidence),True])
+        self.failed()
+        self.assertEqual(self.worker.transfer_not_before,0)
+        ident=self.worker.transfer_attempt
+        probes=self.camera.probes
+        self.worker.once()
+        self.assertEqual((self.camera.calls,self.camera.probes),(3,probes+1))
+        self.assertIsNone(self.worker.transfer_attempt)
+        with self.store.connect() as db:
+            self.assertTrue(r.continuation_record(db,ident)['unknown_outcome_preserved'])
+            self.assertTrue(r.boundary(db,2))
+
+    def test_busy_camera_keeps_retained_exposure_on_hold(self):
+        evidence=dict(stage='compact_body',expected_bytes=128,received_bytes=16,
+                      expected_sha256='b'*64,original_retained=True)
+        self.camera.results=iter([True,r.BodyTimeout(evidence),True])
+        self.failed()
+        ident=self.worker.transfer_attempt
+        self.camera.ready['state']='busy'
+        self.worker.once()
+        self.assertEqual(self.camera.calls,2)
+        self.assertEqual(self.worker.transfer_attempt,ident)
+        self.assertEqual(self.rows('capture_continuations'),[])
+
+    def test_completed_slots_reconcile_verified_exposures_by_capture_time(self):
+        from datetime import datetime,timezone
+        from capture import PhotoCoverage
+        coverage=PhotoCoverage('meter',10,2)
+        def mark(seconds,camera='meter'):
+            coverage.observe(camera,datetime.fromtimestamp(seconds,timezone.utc).isoformat())
+        mark(8);mark(11);mark(12);mark(29,'other');mark(51)
+        self.assertEqual(coverage.missing(52),3)
+        mark(24)
+        self.assertEqual(coverage.missing(52),2)
+        self.assertEqual(coverage.missing(61),2)
     def test_chart_change_during_partial_jpeg_recovers_a_new_slot_after_restart(self):
         setup=SimpleNamespace(status=lambda:{'revision':'meter-a'})
         formats=SimpleNamespace(status=lambda:{'revision':'format-a'})

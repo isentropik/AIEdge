@@ -37,7 +37,8 @@ class Reply(BytesIO):
 class ResumeTests(unittest.TestCase):
     setUp = fixtures.CompactTests.setUp
 
-    def run_capture(self, *, missing=526, feature=True, fault=None, interval=None):
+    def run_capture(self, *, missing=526, feature=True, fault=None, interval=None, anchor='1',
+                    header_seconds=0, readiness_seconds=0):
         payload = self.data
         sha = compact.digest(payload)
         self.calls = []
@@ -52,7 +53,8 @@ class ResumeTests(unittest.TestCase):
             self.calls.append((req.get_method(), req.selector, offset))
             if req.get_method() == 'POST':
                 fields = {'Content-Type': 'application/x-aiedge-q25', 'Content-Length': len(payload),
-                          'X-AIEdge-Anchor': '1', 'X-AIEdge-SHA256': sha}
+                          'X-AIEdge-Anchor': anchor, 'X-AIEdge-SHA256': sha}
+                advance(header_seconds)
                 if feature:
                     fields['X-AIEdge-Compact-Replay'] = '1'
                 if fault=='slow_headers':
@@ -96,7 +98,41 @@ class ResumeTests(unittest.TestCase):
             return Reply(body, fields)
 
         with patch.object(self.camera.opener, 'open', side_effect=open_request), patch.object(compact,'time',clock):
+            self.worker.nominal_slot = self.clock - readiness_seconds + compact.LIGHT_SETTLE_SECONDS
             return self.worker.collect(clock.monotonic(),interval=interval)
+
+    def test_only_confirmed_original_yields_the_foreground_at_the_next_slot(self):
+        for anchor in ('1','0','deferred'):
+            with self.subTest(anchor=anchor), self.assertRaises(BodyTimeout) as caught:
+                self.run_capture(fault='timeout', interval=10, anchor=anchor, header_seconds=6, readiness_seconds=2)
+            self.assertEqual(caught.exception.evidence.get('original_retained'), True if anchor=='1' else None)
+            self.assertEqual(sum(method=='POST' for method,_,_ in self.calls),1)
+            self.assertAlmostEqual(self.clock,1008-compact.SLOT_CLOSE_SECONDS if anchor=='1' else 1030)
+
+    def test_retention_does_not_hide_integrity_failure(self):
+        with self.assertRaises(BodyTimeout) as caught:
+            self.run_capture(fault='wrong_bytes', interval=10)
+        self.assertEqual(caught.exception.replay[0],'digest_mismatch')
+        self.assertNotIn('original_retained',caught.exception.evidence)
+
+    def test_orphan_slot_is_credited_only_after_verified_jpeg_and_proof(self):
+        from capture import PhotoCoverage
+        stamp=datetime(2026,10,2,12,tzinfo=timezone.utc).timestamp()
+        coverage=PhotoCoverage(self.camera.origin,10,stamp)
+        self.store.photo_coverage=coverage
+        frame='a'*32+'-3e8'
+        source=compact.digest(self.image)
+        proof=compact.digest(self.data)
+        with self.store.connect() as db:
+            db.execute('INSERT INTO original_proofs VALUES(?,?,?)',(self.camera.origin,9,self.data))
+        args=(9,source,len(self.image),self.image,frame,proof)
+        with self.assertRaisesRegex(ValueError,'original_image_integrity'):
+            self.worker._receipt((*args[:3],b'broken',*args[4:]),time.monotonic()+1)
+        self.assertEqual(coverage.missing(stamp+20),2)
+        self.assertTrue(self.worker._receipt(args,time.monotonic()+1))
+        self.assertTrue(self.worker._receipt(args,time.monotonic()+1))
+        self.assertEqual(coverage.missing(stamp+20),1)
+        self.assertEqual(self.store.status()['captures'],0)
 
     def test_recovers_same_exposure_and_original_anchor(self):
         self.assertTrue(self.run_capture())
@@ -195,6 +231,47 @@ class ResumeTests(unittest.TestCase):
         self.assertEqual(offsets,[prefix,prefix+compact.REPLAY_CHUNK,prefix+compact.REPLAY_CHUNK])
         self.assertEqual(self.worker.timing['compact_bytes_recovered'],2500)
         self.assertEqual(self.store.status()['captures'],1)
+
+    def test_scheduled_tail_reads_overlap_but_retry_only_unverified_bytes(self):
+        from threading import Barrier, Lock
+        prefix = self.data[:-3305]
+        sha = compact.digest(self.data)
+        evidence = dict(stage='compact_body', expected_bytes=len(self.data), received_bytes=len(prefix),
+                        expected_sha256=sha)
+        failure = compact.PartialCompact(evidence,{},prefix,reset=False)
+        for mode in ('valid','short_first','late_tail','corrupt_tail'):
+            with self.subTest(mode=mode):
+                rendezvous = Barrier(2)
+                lock = Lock()
+                calls = []
+                end_offset = len(prefix)+compact.REPLAY_CHUNK
+                def get(camera,path,*,deadline,limit,replay_total,headers):
+                    self.assertEqual(path,'/api/v1/compact/part')
+                    offset = int(headers['X-AIEdge-Offset'])
+                    with lock:
+                        calls.append(offset)
+                        first_pair = len(calls)<=2
+                    if first_pair:
+                        rendezvous.wait(timeout=3)
+                    body = self.data[offset:offset+limit]
+                    if first_pair and offset==end_offset:
+                        if mode=='late_tail':raise TimeoutError()
+                        if mode=='corrupt_tail':body=bytes([body[0]^1])+body[1:]
+                    if first_pair and offset==len(prefix) and mode=='short_first':
+                        body=body[:512]
+                    return {},body
+                start = time.monotonic()
+                with patch.object(compact,'request',side_effect=get):
+                    if mode=='corrupt_tail':
+                        with self.assertRaises(compact.PartialCompact):
+                            compact.resume_compact(self.camera,failure,start+20,slot_end=start+5)
+                        self.assertEqual(failure.replay[0],'digest_mismatch')
+                    else:
+                        self.assertEqual(compact.resume_compact(self.camera,failure,start+20,slot_end=start+5),
+                                         self.data)
+                self.assertCountEqual(calls[:2],[len(prefix),end_offset])
+                if mode=='late_tail':self.assertEqual(calls[2:],[end_offset])
+                if mode=='short_first':self.assertEqual(calls[2:],[len(prefix)+512])
 
     def test_preheader_timeout_matches_only_one_proven_original_inside_its_request(self):
         from capture import Collector

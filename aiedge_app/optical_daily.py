@@ -35,10 +35,25 @@ def endpoint(snapshot, obs, active, now, max_age):
         conflict = reading.get('consistency') or {}
         indices = conflict.get('dial_indices') or []
         coarse = {d['index'] for d in doc['dials'][:-1]}
-        if (c.get('observation_accepted') is not False or c.get('reason') != 'consumption_positions_contradict_bounds'
-                or reading.get('state') != 'inconsistent' or reading.get('reason') != 'dial_bounds_disagree'
-                or reading.get('format_id') != revision or reading.get('source_sha256') != src['source_sha256']
-                or conflict.get('state') != 'inconsistent' or len(indices) < 2 or not set(indices) <= coarse):
+        if c.get('observation_accepted') is not False:
+            return None
+        if c.get('reason') == 'consumption_partial_requires_full_anchor':
+            # The relative tracker needs a full register anchor. Fine-dial travel
+            # needs the observed fine position from this exact photo, checked again
+            # by replay() against the immutable recognition binding.
+            support = c.get('observation_support') or {}
+            observed = support.get('document_observed')
+            if (c.get('state') != 'unavailable' or support.get('schema_version') != 1
+                    or support.get('source_sha256') != src['source_sha256']
+                    or support.get('pipeline_id') != doc['pipeline_id'] or support.get('partial') is not True
+                    or not isinstance(observed, list) or len(observed) != len(doc['dials'])
+                    or any(type(flag) is not bool for flag in observed) or not observed[-1] or all(observed)
+                    or reading.get('state') == 'inconsistent' and (not indices or not set(indices) <= coarse)):
+                return None
+        elif (c.get('reason') != 'consumption_positions_contradict_bounds'
+              or reading.get('state') != 'inconsistent' or reading.get('reason') != 'dial_bounds_disagree'
+              or reading.get('format_id') != revision or reading.get('source_sha256') != src['source_sha256']
+              or conflict.get('state') != 'inconsistent' or len(indices) < 2 or not set(indices) <= coarse):
             return None
     elif not active:
         return None

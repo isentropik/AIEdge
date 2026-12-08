@@ -67,6 +67,10 @@ def main():
             value=tracker.observe([.01,2],31000000,'runtime-check')
             if value['state']!='estimated' or abs(value['value']-1)>1e-8:raise ValueError('accounting_runtime_contract')
         finally:tracker.close()
+        from consumption_checkpoint import Checkpoints
+        checkpoint = Checkpoints(AccountingNative(a.accounting_library), a.accounting_library)
+        if not checkpoint.codec:
+            raise ValueError('accounting_checkpoint_runtime_missing')
         if not AccountingNative(a.accounting_library).supports_masked:raise ValueError('masked_accounting_runtime_missing')
         tracker=AccountingNative(a.accounting_library).tracker(document)
         try:

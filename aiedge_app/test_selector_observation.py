@@ -334,10 +334,10 @@ class CandidateTests(unittest.TestCase):
             @contextmanager
             def broken():
                 with connect() as db:yield Proxy(db)
-            if self.worker.segment is None:
-                # Reconstruct only the already durable events before retrying the
-                # failed event with the fresh tracker, never reuse advanced state.
-                self.assertTrue(self.worker.once());self.assertTrue(self.worker.once())
+            # The retry must restore the previous checkpoint and reach the same
+            # failed photo in this call, including on the second interruption.
+            with connect() as db:
+                self.assertEqual(db.execute('SELECT event_id FROM consumption_checkpoints WHERE segment_id=(SELECT segment_id FROM consumption_active)').fetchone(),(event-1,))
             with patch.object(self.store,'connect',side_effect=broken),self.assertRaises(sqlite3.OperationalError):self.worker.once()
             self.assertIsNone(self.worker.tracker);self.assertIsNone(self.worker.anchor);self.assertIsNone(self.worker.latest_accepted_full)
             self.assertEqual(self.worker.last_error,'consumption_commit_requires_reconstruction')

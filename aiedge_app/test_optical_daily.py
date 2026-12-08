@@ -146,6 +146,34 @@ class OpticalDailyTests(unittest.TestCase):
         snap['_raw_meter_reading']['source_sha256']='0'*64
         self.assertIsNone(endpoint(snap,None,False,now,90))
 
+    def test_partial_head_keeps_advancing_from_verified_fine_dial_evidence(self):
+        def partial(event, value):
+            snap = self.frame(event, value)
+            snap['_raw_meter_reading'] = {'state':'unavailable'}
+            c = snap['consumption']
+            c.update(state='unavailable', reason='consumption_partial_requires_full_anchor',
+                     observation_support=dict(schema_version=1, source_sha256=c['source_sha256'],
+                                              pipeline_id=DOC['pipeline_id'], partial=True,
+                                              document_observed=[False,False,True]))
+            return snap
+
+        self.publish(self.frame(1,1))
+        self.assertEqual(self.publish(partial(2,1.5))['value_ft3'], '0.40')
+        self.db.execute('INSERT INTO capture_failure_boundaries VALUES(2)')
+        self.assertEqual(self.publish(partial(3,3.2))['value_ft3'], '0.40')
+        self.worker = NominalPublisher(self.checkpoint)
+        head = partial(4,3.8)
+        self.assertEqual(self.publish(head)['value_ft3'], '0.90')
+        self.assertEqual(self.publish(head)['value_ft3'], '0.90')
+        self.assertEqual(self.db.execute('SELECT * FROM capture_failure_boundaries').fetchall(), [(2,)])
+        bad = partial(5,4.1)
+        for field, value in [('source_sha256','wrong'),('pipeline_id','wrong'),
+                             ('document_observed',[True,False,False]),('partial',False)]:
+            with self.subTest(field=field), patch.dict(bad['consumption']['observation_support'],{field:value}):
+                self.assertEqual(self.publish(bad)['event_id'],4)
+        del self.phases[5]
+        self.assertEqual(self.publish(bad)['event_id'],4)
+
     def test_bounds_and_accepted_register_return_have_separate_authority(self):
         one=self.frame(1,2);self.publish(one)
         full=dict(day=MIDNIGHT.date().isoformat(),timezone=ZONE,through=self.phases[1][0],

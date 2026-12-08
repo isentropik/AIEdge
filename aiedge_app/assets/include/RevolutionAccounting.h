@@ -178,7 +178,7 @@ public:
 // that no sequence of adjacent observations permits. This deliberately retains
 // a superset of physical paths: it does not assume independent endpoint errors
 // are an exact jointly feasible path, nor sum clipped noisy volume increments.
-class RevolutionBranchCumulative {
+class RevolutionBranchCumulative { friend struct CheckpointCodec;
     RevolutionIntervalResolver resolver;
     FixedAnchorCumulative<RevolutionObservation,RevolutionIntervalResolver> unbounded;
     bool bounded;
@@ -249,7 +249,7 @@ public:
     }
 };
 
-class RevolutionCumulative {
+class RevolutionCumulative { friend struct CheckpointCodec;
     RevolutionIntervalResolver resolver;
     RevolutionBranchCumulative tracker;
     CumulativeResult published;

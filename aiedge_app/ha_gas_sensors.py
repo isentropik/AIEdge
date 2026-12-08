@@ -82,13 +82,16 @@ class GasSensors:
                           expire_after=expiry,availability_topic=source,enabled_by_default=enabled,
                           availability_template=assign+"{{ 'online' if "+present+" else 'offline' }}",
                           value_template=assign+"{{ v if "+present+" else none }}")
-            if topic in ('daily_nominal', 'absolute_nominal'):
+            if suffix in ('daily_nominal', 'absolute_nominal'):
                 del config['expire_after']
                 del config['availability_topic']
                 del config['availability_template']
                 config['json_attributes_topic'] = source
             if topic == 'absolute_nominal':
                 config['suggested_display_precision'] = 2
+            if suffix == 'tracked_gas':
+                usable = present + " and 0 <= as_timestamp(now()) - as_timestamp(value_json.get('tracked_gas',{}).get('measured_at'),0) <= " + str(expiry)
+                config['availability_template'] = assign + "{{ 'online' if " + usable + " else 'offline' }}"
             if unit: config['unit_of_measurement']=unit
             if state: config['state_class']=state
             if kind: config['device_class']=kind
@@ -104,6 +107,9 @@ class GasSensors:
                field('value_json', 'value_ft3'), enabled=True)
         sensor('absolute_nominal', 'Gas meter reading', 'absolute_nominal',
                field('value_json', 'value_ft3'), kind='gas', state='total', enabled=True)
+        sensor('tracked_gas', 'Tracked gas consumption', 'absolute_nominal', field(field('value_json','tracked_gas'),'value_ft3'),
+               kind='gas', state='total', enabled=True,
+               attributes="{{ value_json.get('tracked_gas',{}) | to_json }}")
         for suffix,name,topic,expr in projected_sensors():
             section='value_json'
             if suffix.startswith('resumed_photo_'):
