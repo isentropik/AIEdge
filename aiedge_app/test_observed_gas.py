@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from capture import Store
-from observed_gas import ObservedGas, advance
+from observed_gas import ObservedGas, advance, receipted
 from reading_format import validate
 
 
@@ -86,7 +86,7 @@ class RelativeTurns(unittest.TestCase):
         src=self.source(2,10)
         full=dict(state='estimated',event_observation=src,
                   dial_positions=[dict(state='estimated',position=p) for p in (2,5,4)])
-        data=([dict(result=full)],{2:(src,'consumption_positions_contradict_bounds')},{},{2:0.12})
+        data=([dict(result=full)],{2:(src,'consumption_positions_contradict_bounds')},{},{2:self.phase('.06')})
         raw=dict(source=src,bands_ft3=[['101.95','102.05']])
         pub=ObservedGas(None,None)
         _,phase,options,basis=pub.samples(self.doc,data,raw)[2]
@@ -95,6 +95,85 @@ class RelativeTurns(unittest.TestCase):
         track=advance(track,src,phase,options,D(5),D('.47'))
         track=self.step(track,3,20,'.06')
         self.assertEqual(list(map(D,track['amount'])),[D(0),D(0),D('.1')])
+
+    def test_late_original_refines_pending_or_finalized_crops_at_same_timestamp(self):
+        from compact_capture import initialize, digest
+        from event_selection import encoded
+        with TemporaryDirectory() as tmp:
+            store = Store(tmp)
+            sources = {i:self.source(i,i) for i in range(1,72)}
+            originals = SimpleNamespace(store=store,recognition=SimpleNamespace(observation_context='c'*64),
+                                        read_bands=lambda doc,src,phase:[(D('101'),D('101'))])
+            def capture_snapshot(e):
+                src = sources[e]
+                c = dict(reason='consumption_partial_requires_full_anchor',state='unavailable',observation_accepted=False,
+                         segment_id=self.segment,format_id=self.fmt,event_observation=src,event_id=e,
+                         observation_context=src['context_id'],source_sha256=src['source_sha256'])
+                return dict(format=self.doc,consumption=c,_timing_event_id=e,_publication_segment_id=self.segment,
+                            latest=dict(sha256=src['source_sha256'],captured_at=src['captured_at']))
+            with store.connect() as db:
+                initialize(db)
+                db.execute('CREATE TABLE consumption_active(segment_id TEXT)')
+                db.execute('CREATE TABLE consumption_segments(segment_id TEXT,format_id TEXT,first_event INTEGER)')
+                db.execute('CREATE TABLE consumption_accepted_full_observations(segment_id TEXT)')
+                db.execute('CREATE TABLE consumption_records(segment_id TEXT,event_id INTEGER,result TEXT)')
+                db.execute('CREATE TABLE event_recognition_bindings(event_id INTEGER,pipeline TEXT,context TEXT,source_sha TEXT,request_sha TEXT)')
+                db.execute('INSERT INTO consumption_active VALUES(?)',(self.segment,))
+                db.execute('INSERT INTO consumption_segments VALUES(?,?,1)',(self.segment,self.fmt))
+                for e,src in sources.items():
+                    sha,pipeline = src['source_sha256'],self.doc['pipeline_id']
+                    db.execute('INSERT INTO frames VALUES(?,?,?,?,?,?,0)',('fixture',str(e),src['captured_at'],src['captured_at'],sha,1))
+                    db.execute('INSERT INTO capture_events VALUES(?,?,?)',(e,'fixture',str(e)))
+                    db.execute('INSERT INTO capture_clocks VALUES(?,?,?,?)',('fixture',str(e),'clock',src['monotonic_us']))
+                    db.execute('INSERT INTO event_recognition_bindings VALUES(?,?,?,?,?)',(e,pipeline,src['context_id'],sha,src['request_sha256']))
+                    rows = [dict(state='unavailable',position=None) for i in range(2)]+[dict(state='estimated',position=2)]
+                    raw = encoded(dict(state='estimated',source_sha256=sha,pipeline_id=pipeline,compact_packet_sha256=sha,
+                                       dial_positions=rows,observation_support=dict(schema_version=1,source_sha256=sha,
+                                                            pipeline_id=pipeline,observed=[False,False,True])))
+                    db.execute('INSERT INTO compact_exposures VALUES(?,?,?,?,?,?,?,?,?)',(e,sha,b'x',sha,int(e==3),pipeline,2,raw,digest(raw.encode())))
+            def bindings(_,db,doc,head,segment,first,last):
+                receipts = receipted(db,doc,head,first,last)
+                return {i:(sources[i],self.phase('1'),originals.read_bands(doc,sources[i],None) if i in receipts else [],'compact')
+                        for i in range(first,last+1)}
+            def check(out,e,pending=False):
+                snap=capture_snapshot(e)
+                if pending:
+                    snap.update(consumption=None,_observed_publication_pending=True)
+                return out.state(snap,90,datetime.fromisoformat(sources[e]['captured_at']))
+            with patch.object(ObservedGas,'bindings',bindings),patch.object(ObservedGas,'samples',lambda _,doc,b,p:b):
+                preview=ObservedGas(originals,Path(tmp)/'preview.sqlite')
+                finalized=ObservedGas(originals,Path(tmp)/'finalized.sqlite')
+                self.assertIsNone(check(preview,1,True))
+                self.assertEqual(check(preview,2,True)['anchor_event_id'],1)
+                with store.connect() as db:
+                    db.execute('INSERT INTO consumption_records VALUES(?,?,?)',(self.segment,2,encoded(capture_snapshot(2)['consumption'])))
+                self.assertEqual(check(preview,3,True)['maximum'],.1)
+                self.assertEqual(check(finalized,3)['maximum'],.1)
+                # A second publisher is already over one replay page ahead when the original arrives.
+                long=ObservedGas(originals,Path(tmp)/'long.sqlite')
+                check(long,2)
+                check(long,65)
+                self.assertEqual(check(long,70)['maximum'],.1)
+                sha=sources[3]['source_sha256']
+                with store.connect() as db:
+                    db.execute('INSERT INTO original_receipts VALUES(?,?,?,?,?,?,?)',('fixture',1,'wrong',sha,1,sha,3))
+                self.assertEqual(check(preview,3,True)['maximum'],.1)
+                with store.connect() as db:
+                    db.execute('INSERT INTO original_receipts VALUES(?,?,?,?,?,?,?)',('fixture',2,'3',sha,1,sha,3))
+                for out,pending in ((preview,True),(finalized,False)):
+                    value=check(out,3,pending)
+                    self.assertEqual((value['value'],value['minimum'],value['maximum']),(0,0,.05))
+                    self.assertEqual((value['event_id'],value['captured_at']),(3,sources[3]['captured_at']))
+                    self.assertEqual(check(ObservedGas(originals,out.path),3,pending),value)
+                self.assertEqual(check(long,70)['event_id'],70)
+                self.assertEqual(check(long,71)['event_id'],71)
+                self.assertIsNone(long.refinement)
+                with store.connect() as db:
+                    db.execute("INSERT INTO capture_failure_boundaries VALUES(1,3,'body_timeout','unknown')")
+                self.assertIsNone(check(preview,4,True))
+                resumed=check(preview,5,True)
+                self.assertEqual(resumed['anchor_event_id'],4)
+                self.assertIsNone(resumed['unresolved_gap']['delta'])
 
     def test_missing_event_clock_discontinuity_and_capture_failure(self):
         seed = self.step(None,1,0,'1',[self.phase('101')])

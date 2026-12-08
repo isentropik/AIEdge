@@ -13,11 +13,56 @@ from observation_support import observed_rows
 from optical_daily import endpoint
 from reading_bounds import feasible_ranges
 from register_replay import PAGE
+from original_meter import OriginalMeter
+from reading_format import validate
 
 
 PARTIAL = 'consumption_partial_requires_full_anchor'
 CONFLICT = 'consumption_positions_contradict_bounds'
 MAX_BRANCHES = 128
+
+
+def compact_phase(doc, src, packet):
+    dial = doc['dials'][-1]
+    mask = fine_mask(packet, src['source_sha256'], doc['pipeline_id'], len(doc['dials']))
+    result = saved_result(packet)
+    if packet[4] != dial['index'] or result.get('state') != 'estimated' or observed_rows(result) != mask:
+        return None
+    position = result['dial_positions'][dial['index']]['position']
+    if type(position) not in (int, float) or not 0 <= position < 10:
+        return None
+    scale = number(dial['value_per_revolution']) / 10
+    center, error = number(position) * scale, number(dial['position_error']) * scale
+    return center-error, center+error
+
+
+def receipted(db, doc, head, first, last):
+    """Only allow a stored JPEG matching the exposure, clock, pipeline and crop digest."""
+    result = {}
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='original_receipts'").fetchone():
+        return result
+    after = first-1
+    tip = dict(head,event_id=last)
+    while after < last:
+        batch = OriginalMeter.receipt_rows(db,doc,tip,after)
+        result.update(batch)
+        if len(batch) < 4:
+            break
+        after = batch[-1][0]
+    return result
+
+
+def observation(track, segment, gap, rate):
+    if not track or not track['amount']:
+        return None
+    src = track['head']
+    value, lo, hi = map(float, track['amount'])
+    return dict(value=value, minimum=lo, maximum=hi, event_id=src['event_id'], format_id=src['format_id'],
+                segment_id=segment, captured_at=src['captured_at'], source_sha256=src['source_sha256'],
+                last_reset=datetime.fromisoformat(track['start']['captured_at']).astimezone(timezone.utc).isoformat(),
+                anchor_event_id=track['start']['event_id'], interval_start_reason=track['reason'],
+                unresolved_gap=gap, maximum_rate_per_second=float(rate),
+                coverage='observed_interval_only', method='photo_relative_turn_count', accuracy_verified=False)
 
 
 def lifts(measured, outer, turn):
@@ -119,6 +164,62 @@ class ObservedGas:
         self.originals = originals
         self.path = checkpoint
         self.last = None
+        self.refinement = None
+
+    def refine(self, doc, record, revision):
+        """Apply newly received originals to the still-open interval, one page per poll."""
+        seed_track = record.get('interval_seed')
+        checked = record.get('receipt_revision',revision)
+        if not seed_track or checked >= revision:
+            return record
+        src = record['cursor']
+        start, end = seed_track['start']['event_id'], src['event_id']
+        key = (record['segment'],src['context_id'],start,checked)
+        with self.originals.store.connect() as db:
+            db.execute('BEGIN')
+            if self.refinement is None or self.refinement[0] != key:
+                found = db.execute('SELECT 1 FROM original_receipts WHERE rowid>? AND rowid<=? '
+                                   'AND camera=? AND event_id BETWEEN ? AND ? LIMIT 1',
+                                   (checked,revision,src['camera'],start,end)).fetchone()
+                if not found:
+                    return dict(record,receipt_revision=revision)
+                first, track, until = start, seed_track, revision
+            else:
+                _,first,track,until = self.refinement
+            last = min(end,first+PAGE-1)
+            bound = self.bindings(db,doc,src,record['segment'],first,last)
+            cut = db.execute('SELECT 1 FROM capture_failure_boundaries WHERE after_event_id>=? '
+                             'AND after_event_id<? LIMIT 1',(start,last)).fetchone()
+        samples = self.samples(doc,bound,None)
+        turn = number(doc['dials'][-1]['value_per_revolution'])
+        rate = number(doc['maximum_rate_per_second'])
+        self.refinement = None
+        for event in range(first,last+1):
+            sample = samples.get(event)
+            if cut or not sample or sample[3] != track['basis']:
+                return dict(record,receipt_revision=until)
+            source,phase,options,basis = sample
+            if event == start:
+                if options:
+                    # At the origin, start and end describe the very same dial position.
+                    paths = {(k,max(lo,a),min(hi,b)) for k,_,_,lo,hi in prior_paths(track,options,0,turn)
+                             for a,b in options if max(lo,a) <= min(hi,b)}
+                    if not paths:
+                        return dict(record,receipt_revision=until)
+                    track = dict(track,relative=False,paths=[list(map(str,(k,a,b,a,b))) for k,a,b in sorted(paths)])
+            else:
+                track = advance(track,source,phase,options,turn,rate)
+                if not track or track['start']['event_id'] != start:
+                    return dict(record,receipt_revision=until)
+                track['basis'] = basis
+        if last < end:
+            self.refinement = key,last+1,track,until
+            return record
+        refined = observation(track,record['segment'],record['gap'],rate)
+        old = record['output']
+        if old and (not refined or refined['minimum'] < old['minimum'] or refined['maximum'] > old['maximum']):
+            return dict(record,receipt_revision=until)
+        return dict(record,track=track,output=refined,receipt_revision=until)
 
     def checkpoint(self):
         with closing(sqlite3.connect(self.path, timeout=1)) as db:
@@ -154,9 +255,7 @@ class ObservedGas:
             from event_observation_read import read_event
             readings = [read_event(self.originals.store, s['event_id'], s['source_sha256'],
                                    doc['pipeline_id'], s['context_id']) for s in sources]
-        receipts = dict(db.execute('SELECT event_id,sha FROM original_receipts WHERE event_id BETWEEN ? AND ?',
-                                   (first,last))) if db.execute(
-            "SELECT 1 FROM sqlite_master WHERE name='original_receipts'").fetchone() else {}
+        receipts = receipted(db,doc,head,first,last)
         compact = {}
         for item in readings:
             result = item['result']
@@ -167,11 +266,7 @@ class ObservedGas:
             if packet:
                 compact[src['event_id']] = None
                 try:
-                    mask = fine_mask(packet,src['source_sha256'],doc['pipeline_id'],len(doc['dials']))
-                    fine = saved_result(packet)
-                    if (packet[4] == doc['dials'][-1]['index'] and fine.get('state') == 'estimated'
-                            and observed_rows(fine) == mask):
-                        compact[src['event_id']] = fine['dial_positions'][packet[4]]['position']
+                    compact[src['event_id']] = compact_phase(doc,src,packet)
                 except (ValueError, TypeError, IndexError, KeyError):
                     continue
         return readings, records, receipts, compact
@@ -195,12 +290,11 @@ class ObservedGas:
             positions = result['dial_positions']
             # Queued originals and compact crops have different optics/encoding.
             # Use the same fine observation stream on both sides of an original.
-            position = compact.get(src['event_id'], positions[dial['index']]['position'])
-            if position is None:
-                continue
-            center = number(position) * turn / 10
+            center = number(positions[dial['index']]['position']) * turn / 10
             error = number(dial['position_error']) * turn / 10
-            phase = (center-error, center+error)
+            phase = compact.get(src['event_id'], (center-error,center+error))
+            if phase is None:
+                continue
             # A retained original can also correspond to a fine-only binding.
             opts = []
             if current_photo and current_photo.get('source') == src:
@@ -252,11 +346,20 @@ class ObservedGas:
                                   'AND context=? AND source_sha=? AND request_sha=?', (cursor['event_id'],
                                   doc['pipeline_id'],cursor['context_id'],cursor['source_sha256'],cursor['request_sha256'])).fetchone():
                     previous = None
-            if previous and event <= previous['cursor']['event_id']:
-                if head == previous['cursor']:
-                    self.last = previous
-                    return previous['output']
+            if previous and event < previous['cursor']['event_id']:
                 return None
+            revision = 0
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='original_receipts'").fetchone():
+                revision = db.execute('SELECT COALESCE(MAX(rowid),0) FROM original_receipts').fetchone()[0]
+            if previous and event == previous['cursor']['event_id']:
+                if head != previous['cursor']:
+                    return None
+                db.rollback()
+                record = self.refine(doc,previous,revision)
+                if record is not previous:
+                    self.save(record)
+                self.last = record
+                return record['output']
             first = previous['cursor']['event_id']+1 if previous else max(active[0],event-PAGE+1)
             last = min(event, first+PAGE-1)
             bindings = self.bindings(db, doc, head, segment, first, last)
@@ -276,12 +379,15 @@ class ObservedGas:
         # Decode JPEGs only after releasing the capture database read transaction.
         samples = self.samples(doc, bindings, snapshot.get('_photo_register'))
         track = previous['track'] if previous else None
+        interval_seed = previous.get('interval_seed') if previous else None
+        checked = previous.get('receipt_revision',revision) if previous else revision
         turn = number(doc['dials'][-1]['value_per_revolution'])
         rate = number(doc['maximum_rate_per_second'])
         for eid in range(first, last+1):
             sample = samples.get(eid)
             if sample is None:
                 track = None
+                interval_seed = None
                 continue
             src, phase, options, basis = sample
             reason = 'capture_failure' if eid in cuts else None
@@ -290,6 +396,10 @@ class ObservedGas:
             track = advance(track, src, phase, options, turn, rate, reason)
             if track:
                 track['basis'] = basis
+                if track['start']['event_id'] == eid:
+                    interval_seed, checked = track, revision
+            else:
+                interval_seed = None
         if last == event and last in samples and samples[last][0] != head:
             return None
         if not end_row:
@@ -297,49 +407,60 @@ class ObservedGas:
         src = samples[last][0] if last in samples else dict(zip(
             ('camera','source_sha256','captured_at','clock_id','monotonic_us'),end_row),
             event_id=last,context_id=head['context_id'],format_id=head['format_id'])
-        output = None
-        if track and track['amount']:
-            value, lo, hi = map(float, track['amount'])
-            output = dict(value=value, minimum=lo, maximum=hi, event_id=last, format_id=src['format_id'],
-                          segment_id=segment, captured_at=src['captured_at'], source_sha256=src['source_sha256'],
-                          last_reset=datetime.fromisoformat(track['start']['captured_at']).astimezone(timezone.utc).isoformat(),
-                          anchor_event_id=track['start']['event_id'], interval_start_reason=track['reason'],
-                          unresolved_gap=gap, maximum_rate_per_second=float(rate),
-                          coverage='observed_interval_only', method='photo_relative_turn_count', accuracy_verified=False)
-        self.save(dict(segment=segment, cursor=src, track=track, output=output, gap=gap))
-        return output if last == event else None
+        output = observation(track,segment,gap,rate)
+        state = dict(segment=segment,cursor=src,track=track,output=output,gap=gap,
+                     interval_seed=interval_seed,receipt_revision=checked)
+        state = self.refine(doc,state,revision)
+        self.save(state)
+        return state['output'] if last == event else None
 
     def pending(self, snapshot, max_age, now):
-        """Use the latest completed observation at its own timestamp while recognition catches up."""
+        """Read committed crops while the full-register reader waits for a JPEG."""
         latest = snapshot.get('_timing_event_id')
         segment = snapshot.get('_publication_segment_id')
         if not snapshot.get('_observed_publication_pending') or type(latest) is not int or not segment:
             return None
+        doc = snapshot['format']
+        if doc.get('unit') != 'ft3':
+            return None
+        format_id = validate(doc)[1]
+        context_id = self.originals.recognition.observation_context
         with self.originals.store.connect() as db:
             db.execute('BEGIN')
+            active = db.execute('SELECT first_event FROM consumption_segments JOIN consumption_active USING(segment_id) '
+                                'WHERE segment_id=? AND format_id=?',(segment,format_id)).fetchone()
+            if not active or db.execute('SELECT 1 FROM consumption_accepted_full_observations WHERE segment_id=? LIMIT 1',
+                                        (segment,)).fetchone():
+                return None
             completed = db.execute('SELECT event_id,result FROM consumption_records JOIN consumption_active USING(segment_id) '
                                    'WHERE segment_id=? AND event_id<=? ORDER BY event_id DESC LIMIT 1',
                                    (segment, latest)).fetchone()
-            if not completed or latest - completed[0] >= PAGE:
+            record = json.loads(completed[1]) if completed else None
+            if completed and (record.get('event_id') != completed[0] or record.get('reason') not in (CONFLICT, PARTIAL)
+                              or record.get('state') != 'unavailable' or record.get('observation_accepted') is not False):
                 return None
-            event, encoded = completed
-            record = json.loads(encoded)
-            if record.get('event_id') != event or record.get('reason') not in (CONFLICT, PARTIAL):
+            event = completed[0] if completed else max(active[0],getattr(self.originals.recognition,'observation_first_event',active[0]))
+            if not 0 <= latest-event < PAGE:
                 return None
-            if db.execute('SELECT 1 FROM capture_failure_boundaries WHERE after_event_id BETWEEN ? AND ? LIMIT 1',
-                          (event, latest)).fetchone():
+            cuts = {r[0]+1 for r in db.execute('SELECT after_event_id FROM capture_failure_boundaries '
+                                               'WHERE after_event_id BETWEEN ? AND ?', (event,latest-1))}
+            if db.execute('SELECT 1 FROM capture_failure_boundaries WHERE after_event_id=? LIMIT 1',(latest,)).fetchone():
                 return None
             rows = db.execute('SELECT e.event_id,e.camera,k.clock_id,k.monotonic_us,f.captured_at,f.sha256 '
                               'FROM capture_events e JOIN frames f USING(camera,frame_id) JOIN capture_clocks k '
                               'USING(camera,frame_id) WHERE e.event_id BETWEEN ? AND ? ORDER BY e.event_id',
                               (event, latest)).fetchall()
-        if len(rows) != latest - event + 1:
-            return None
+            if len(rows) != latest-event+1:
+                return None
+            packets = [evidence(db, row[0]) for row in (rows[1:] if completed else rows)]
+            receipts = {}
+            if any(packets):
+                tip = dict(camera=rows[-1][1],clock_id=rows[-1][2],event_id=latest,format_id=format_id)
+                receipts = receipted(db,doc,tip,event+1 if completed else event,latest)
+            prior_cut = None if completed else db.execute('SELECT max(after_event_id) FROM capture_failure_boundaries '
+                                                         'WHERE after_event_id<?',(event,)).fetchone()[0]
         keys = ('event_id', 'camera', 'clock_id', 'monotonic_us', 'captured_at', 'source_sha256')
         first, *later = (dict(zip(keys, values)) for values in rows)
-        source = record.get('event_observation') or {}
-        if any(source.get(k) != first[k] for k in keys):
-            return None
         head = first
         for next_photo in later:
             if interval(head, next_photo)['state'] != 'continuous':
@@ -348,6 +469,49 @@ class ObservedGas:
         frame = snapshot.get('latest') or {}
         if (head['captured_at'],head['source_sha256']) != (frame.get('captured_at'),frame.get('sha256')):
             return None
-        return self.state(dict(format=snapshot['format'],consumption=record,_timing_event_id=event,
-                               _publication_segment_id=segment,
-                               latest=dict(captured_at=first['captured_at'],sha256=first['source_sha256'])),max_age,now)
+        stamp = datetime.fromisoformat(head['captured_at'])
+        if stamp.tzinfo is None or not 0 <= (now-stamp).total_seconds() <= max_age:
+            return None
+        # Only finalized records advance the durable cursor. Replaying the short pending
+        # tail on each publication lets a late JPEG constrain its own exposure exactly once.
+        track = gap = None
+        if completed:
+            source = record.get('event_observation') or {}
+            if any(source.get(k) != first[k] for k in keys) or source.get('context_id') != context_id:
+                return None
+            completed_snapshot = dict(format=doc,consumption=record,_timing_event_id=event,_publication_segment_id=segment,
+                                      latest=dict(captured_at=first['captured_at'],sha256=first['source_sha256']))
+            if not any(packets):
+                return None if cuts else self.state(completed_snapshot,max_age,now)
+            at = datetime.fromisoformat(first['captured_at'])
+            if not endpoint(completed_snapshot,True,True,at,max_age):
+                return None
+            self.state(completed_snapshot,max_age,at)
+            base = self.last
+            if not base or base['cursor'] != source or base['segment'] != segment:
+                return None
+            track, gap = base['track'], base['gap']
+        else:
+            later.insert(0,first)
+            if prior_cut is not None:
+                gap = dict(reason='capture_failure',first_event=prior_cut+1,delta=None)
+        if not all(packets):
+            return None
+        turn, rate = number(doc['dials'][-1]['value_per_revolution']), number(doc['maximum_rate_per_second'])
+        for row, packet in zip(later, packets):
+            src = dict(row,format_id=format_id,context_id=context_id)
+            reason = None
+            if src['event_id'] in cuts:
+                reason = 'capture_failure'
+                gap = dict(reason=reason,first_event=src['event_id'],delta=None)
+            phase = compact_phase(doc,src,packet)
+            if phase is None:
+                track = None
+                continue
+            options = self.originals.read_bands(doc,src,phase) if receipts.get(src['event_id']) == src['source_sha256'] else []
+            if track and track['basis'] != 'compact':
+                reason = reason or 'fine_measurement_source_changed'
+            track = advance(track,src,phase,options,turn,rate,reason)
+            if track:
+                track['basis'] = 'compact'
+        return observation(track,segment,gap,rate)

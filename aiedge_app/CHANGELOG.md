@@ -1,3 +1,7 @@
+## 0.2.0-dev176
+
+- Publish supported usage from each verified dial crop while the full-register reader processes queued originals. A matching JPEG can narrow the reading for its exposure. Capture gaps and ambiguous turns start new usage intervals.
+
 ## 0.2.0-dev175
 
 - Start measuring relative usage at the first supported fine-dial position. When a full photo establishes the register position, retain every compatible turn offset and the usage already measured. A capture break or ambiguous turn still starts a fresh interval.
