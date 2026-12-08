@@ -410,6 +410,9 @@ class Collector:
         if type(recovery_floor) is not int or recovery_floor<1:raise ValueError('invalid_recovery_floor')
         self.recovery_floor=recovery_floor;self.recovery_state='ready'
         self.admission_retry=False
+        self.first_admission=True
+        self.database_gap_file=store.root/'pending-admission-gap.json'
+        self.database_gap_pending=self.database_gap_file.exists()
         self.readiness_failures=0;self.readiness_retry_delay=0
         self.transfer_attempt=None;self.transfer_failures=0;self.transfer_not_before=0
         self.storage_attempt=None;self.storage_wait=False
@@ -454,6 +457,7 @@ class Collector:
             self._controlled_once()
     def _controlled_once(self):
         if self.stop.is_set():return
+        if self.database_gap_pending and not self._flush_database_gap():return
         # While storage is low, inspect only the local filesystem. Do not
         # contact the camera or fill a nearly-full disk with repeated failures.
         if self.storage_wait:
@@ -597,7 +601,11 @@ class Collector:
             if self.continuation_context is not None:context=self.continuation_context()
             self.cycle_phases['capture_context_s']=round(time.monotonic()-context_started,3)
             phase='capture_admission'
-            attempt,after=capture_recovery.begin(self.store,self.recovery_floor,self.cycle_phases)
+            if self.first_admission:
+                attempt,after=capture_recovery.begin(self.store,self.recovery_floor,self.cycle_phases,startup_interval=self.interval)
+                self.first_admission=False
+            else:
+                attempt,after=capture_recovery.begin(self.store,self.recovery_floor,self.cycle_phases)
             phase='capture_and_store'
             self.last_cycle_attempt=attempt
             self.store.active_capture_attempt=attempt
@@ -641,6 +649,18 @@ class Collector:
                     pass
             rejected=attempt is not None and isinstance(e,capture_recovery.FreshnessRejected)
             outcome='rejected' if rejected else 'unknown'
+            if attempt is None and phase in ('capture_context','capture_admission') and self._database_locked(e):
+                # No photo request has been issued. Preserve the missed exposure
+                # even if the SQLite writer is unavailable for the whole backup.
+                try:
+                    from durable_file import replace_json
+                    replace_json(self.database_gap_file,self.last_error['at'])
+                    self.database_gap_pending=True
+                except OSError:
+                    self.recovery_state='held';self.stop.set()
+                    return
+                self._flush_database_gap()
+                return
             try:
                 typed_request=isinstance(e,capture_recovery.RequestTimeout)
                 response=isinstance(e,capture_recovery.TransientHTTPResponse)
@@ -699,6 +719,40 @@ class Collector:
             elif rejected and reason is None:self.recovery_state='waiting_for_next_slot'
             else:self.recovery_state='held';self.stop.set()
         finally:self.store.active_capture_attempt=None
+
+    @staticmethod
+    def _database_locked(error):
+        return isinstance(error,sqlite3.OperationalError) and (
+            (getattr(error,'sqlite_errorcode',0) or 0)&255) in (sqlite3.SQLITE_BUSY,sqlite3.SQLITE_LOCKED)
+
+    def _flush_database_gap(self):
+        import capture_recovery
+        try:
+            stamp=json.loads(self.database_gap_file.read_bytes())
+            at=datetime.fromisoformat(stamp)
+            if at.tzinfo is None:raise ValueError('capture_gap_time_invalid')
+            with self.store.lock,self.store.connect() as db:
+                db.execute('BEGIN IMMEDIATE')
+                reason,_=capture_recovery.readiness(db,self.recovery_floor)
+                if reason:raise ValueError(reason)
+                row=db.execute('SELECT e.event_id,f.received_at FROM capture_events e JOIN frames f USING(camera,frame_id) '
+                               'ORDER BY e.event_id DESC LIMIT 1').fetchone()
+                if row and datetime.fromisoformat(row[1])>at:raise ValueError('capture_gap_head_changed')
+                after=row[0] if row else 0
+                if not db.execute("SELECT 1 FROM capture_failure_boundaries WHERE after_event_id=? "
+                                  "AND error='capture_database_busy' AND outcome='unknown'",(after,)).fetchone():
+                    capture_recovery.record_schedule_gap(db,after,stamp,'capture_database_busy')
+            self.database_gap_file.unlink()
+            sync_directory(self.database_gap_file.parent)
+            self.database_gap_pending=False
+        except (sqlite3.Error,OSError,TypeError,ValueError) as error:
+            if not self._database_locked(error):
+                self.last_error={'error':str(error) if isinstance(error,ValueError) else type(error).__name__}
+                self.recovery_state='held';self.stop.set()
+                return False
+        self.last_error=dict(self.last_error or {},error='capture_database_wait' if self.database_gap_pending else 'capture_database_retry')
+        self.recovery_state='waiting_for_next_slot';self.readiness_retry_delay=max(10,self.interval)
+        return not self.database_gap_pending
     def _recover_storage(self):
         """Resume new captures only after accepting the durable unknown boundary."""
         import capture_recovery as recovery

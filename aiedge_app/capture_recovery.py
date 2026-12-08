@@ -341,7 +341,25 @@ def readiness(db,first,history=None):
     count=db.execute("SELECT COUNT(*) FROM continuous_capture_attempts a JOIN continuous_capture_outcomes o USING(attempt_id) WHERE a.first_event=? AND o.outcome='rejected'",(first,)).fetchone()[0]
     return reason,count
 
-def begin(store,first,phases=None):
+def record_schedule_gap(db, after, stamp, error):
+    ident=db.execute('INSERT INTO failures VALUES(?,?)',(stamp,error)).lastrowid
+    db.execute('INSERT INTO capture_failure_boundaries VALUES(?,?,?,?)',(ident,after,error,'unknown'))
+
+
+def record_startup_gap(db, after, interval):
+    # Compare server receipt times. Only a previous committed scheduled photo
+    # can establish the start of this outage. An existing boundary covers it.
+    row=db.execute('SELECT f.received_at FROM capture_events e JOIN frames f USING(camera,frame_id) '
+                   'JOIN continuous_capture_outcomes o ON o.event_id=e.event_id AND o.outcome=\'committed\' '
+                   'WHERE e.event_id=? AND NOT EXISTS (SELECT 1 FROM capture_failure_boundaries WHERE after_event_id=?)',
+                   (after,after)).fetchone()
+    if row:
+        stamp=datetime.now(timezone.utc)
+        if (stamp-datetime.fromisoformat(row[0])).total_seconds()>=max(660,2*interval):
+            record_schedule_gap(db,after,stamp.isoformat(),'capture_schedule_interrupted')
+
+
+def begin(store,first,phases=None,*,startup_interval=None):
     started=time.monotonic()
     with store.lock:
         locked=time.monotonic()
@@ -352,6 +370,8 @@ def begin(store,first,phases=None):
             if reason:raise ValueError(reason)
             checked=time.monotonic()
             after=db.execute('SELECT COALESCE(MAX(event_id),0) FROM capture_events').fetchone()[0]
+            if startup_interval is not None and after:
+                record_startup_gap(db,after,startup_interval)
             ident=uuid.uuid4().hex
             db.execute('INSERT INTO continuous_capture_attempts VALUES(?,?,?,?)',(ident,first,after,datetime.now(timezone.utc).isoformat()))
             store.admission.inserted(db,ident)

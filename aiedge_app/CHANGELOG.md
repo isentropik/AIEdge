@@ -1,3 +1,8 @@
+## 0.2.0-dev170
+
+- Preserve a missed capture when the database is locked before the request. Resume scheduled capture once the writer clears and the ledger confirms the previous request finished.
+- Recover a held meter reading using two independently saved full photos and the intervening dial readings. A wall-clock adjustment between adjacent exposures can advance the absolute meter when the camera clock and dial positions rule out an extra turn.
+
 ## 0.2.0-dev169
 
 - Reuse verified chart rates for a held meter photo when the daily movement archive is unavailable.

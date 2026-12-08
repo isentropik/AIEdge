@@ -109,6 +109,27 @@ def elapsed_seconds(source, last_time, last_clock, last_tick):
     return wall
 
 
+def register_step_limit(previous, current, previous_phase, phase, turn, rate):
+    """Allow a UTC adjustment only if both clocks and the measured dials select one turn."""
+    timing = interval(previous, current)
+    if timing["state"] == "continuous":
+        if timing["elapsed_seconds"] < 660:
+            return rate * (current["monotonic_us"] - previous["monotonic_us"]) / 1000000
+        return None
+    if (timing["reason"] != "capture_clock_utc_discontinuity"
+            or current["event_id"] != previous["event_id"] + 1):
+        return None
+    tick = Decimal(current["monotonic_us"] - previous["monotonic_us"]) / 1000000
+    wall = number((datetime.fromisoformat(current["captured_at"])
+                   - datetime.fromisoformat(previous["captured_at"])).total_seconds())
+    if min(wall, tick) <= 0 or max(wall, tick) >= 660 or rate * max(wall, tick) >= turn:
+        return None
+    earliest = ((previous_phase[0] - phase[1]) / turn).to_integral_value(rounding=ROUND_CEILING)
+    latest = ((previous_phase[1] + rate * max(wall, tick) - phase[0]) / turn).to_integral_value(rounding=ROUND_FLOOR)
+    if earliest == latest and phase[0] + earliest * turn <= previous_phase[1] + rate * min(wall, tick):
+        return rate * tick
+
+
 def matches_measurement(state, source):
     return (state["event_id"], state["source_sha256"], state["measured_at"]) == (
         source["event_id"],
@@ -165,8 +186,11 @@ def update(track, store, snapshot, source, options, floor, photo_center=None, *,
     rate = meter_rate(doc) if rate is None else rate
     first = old["event_id"] + 1
     stop = min(source["event_id"], first + PAGE - 1)
+    slower = {}
+    paired = bool(track.get("confirming_predecessor")) and len(doc["dials"]) > 1
     with store.connect() as db:
-        samples = phases(db, old["event_id"], stop, doc, source, same_clock=False)
+        extra = {"slow_phases": slower} if paired else {}
+        samples = phases(db, old["event_id"], stop, doc, source, same_clock=False, **extra)
         predecessor = samples.get(old["event_id"])
         if predecessor is None and gap_options:
             predecessor = phases(db, old["event_id"], old["event_id"], doc, old).get(old["event_id"])
@@ -209,22 +233,17 @@ def update(track, store, snapshot, source, options, floor, photo_center=None, *,
             ).fetchone())
     # When a real link is missing, only an independent, current absolute measurement can re-anchor.
     # This changes meter position, never the consumption ledger or the existing daily checkpoint.
+    previous_phase = predecessor[1]
     for eid in range(first, stop + 1):
         row = samples.get(eid)
         if not row:
             break
         current, phase = row
         prev = track["source"]
-        timing = interval(prev, current)
-        if (
-            eid in breaks
-            or prev["context_id"] != current["context_id"]
-            or timing["state"] != "continuous"
-            or timing["elapsed_seconds"] >= 660
-        ):
+        limit = register_step_limit(prev, current, previous_phase, phase, turn, rate)
+        if eid in breaks or prev["context_id"] != current["context_id"] or limit is None:
             options = options or gap_options
             break
-        limit = rate * number(current["monotonic_us"] - prev["monotonic_us"]) / 1000000
         absolute = options if eid == source["event_id"] else None
         updated = advance(track, current, phase, turn, limit, absolute)
         if updated is None:
@@ -232,9 +251,21 @@ def update(track, store, snapshot, source, options, floor, photo_center=None, *,
             if absolute and advance(track, current, phase, turn, limit, None):
                 return dict(track, needs_confirmation=True)
             break
+        if eid in slower and not updated.get("needs_confirmation"):
+            # Each periodic slow-dial interval is an absolute phase at this exposure.
+            # Intersect the whole reachable envelope, including every compatible wrap.
+            # A conflicting reading cannot select a different turn for the register.
+            outer = tuple(map(number, updated["outer"]))
+            period = number(doc["dials"][-2]["value_per_revolution"])
+            clipped = advance_band(outer, slower[eid], period, 0)
+            level = number(updated["level"])
+            if clipped and advance_band((level, level), slower[eid], period, 0):
+                updated["outer"] = list(map(str, clipped))
+                updated["display"] = measurement(updated, current)
         if track.get("needs_confirmation") and not absolute:
             updated.update(display=track["display"], needs_confirmation=True)
         track = updated
+        previous_phase = phase
     else:
         return track
     if confirmed_break:
@@ -347,12 +378,12 @@ def project(prior, record, reason, snapshot, obs, daily, now, max_age, originals
     support = consumption.get('observation_support') or {}
     waiting_for_anchor = consumption.get('reason') == 'consumption_partial_requires_full_anchor'
     if (originals is not None and obs and isinstance(support.get('partial'), bool)
-            and (not track or track['source'] != src and before
+            and (not track or track.get('needs_confirmation') or track['source'] != src and before
                  and (waiting_for_anchor or track['source'] == before['source']))):
         track = originals.recover(track, record, legacy, snapshot, src, rate=rate)
     if not track:
         return None, False
-    if doc.get('pipeline_id') and len(doc['dials']) > 1:
+    if doc.get('pipeline_id') and len(doc['dials']) > 1 and not track.get("confirming_predecessor"):
         from register_replay import refine
         track = refine(store, doc, track, rate, originals)
     latest = track["display"]
