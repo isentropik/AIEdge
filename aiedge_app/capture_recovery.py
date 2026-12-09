@@ -129,10 +129,10 @@ def transfer_record(db,ident,*,saved=None):
         evidence['transport_error']='connection_reset'
     return evidence,row[2]
 
-def transfer_review(db,first,context,ident):
+def transfer_review(db,first,context,ident,*,atomic=False):
     evidence,context_hash=transfer_record(db,ident)
     if digest(context)!=context_hash:raise ValueError('transfer_context_changed')
-    review=continuation_review(db,first,context)
+    review=continuation_review(db,first,context,atomic=atomic)
     if review['attempt_id']!=ident:raise ValueError('transfer_attempt_changed')
     return review
 
@@ -506,7 +506,7 @@ def continuation_record(db,ident):
     return result
 
 
-def continuation_review(db,first,context):
+def continuation_review(db,first,context,*,atomic=False):
     """Read all capture ledger metadata; no camera I/O and no database writes.
 
     A review describes acceptance of an unknown historical gap, never evidence
@@ -547,15 +547,23 @@ def continuation_review(db,first,context):
     if invalid or count>=MAX_REJECTIONS:raise ValueError(invalid or 'freshness_recovery_exhausted')
     # Hash complete ordered metadata, including all historical contexts and prior
     # acceptances. Changes while a human reviews the action invalidate its token.
-    hashes={}
-    if http_table_exists(db) and db.execute('SELECT 1 FROM capture_http_responses LIMIT 1').fetchone():
-        hashes['capture_http_responses']=digest(db.execute('SELECT rowid,* FROM capture_http_responses ORDER BY rowid').fetchall())
-    for table in ('frames','capture_events','capture_clocks','failures','capture_failure_boundaries','continuous_capture_attempts','continuous_capture_outcomes','capture_continuations','storage_continuations','capture_transfer_timeouts','capture_request_timeouts','capture_interruptions'):
-        hashes[table]=digest(db.execute('SELECT rowid,* FROM '+table+' ORDER BY rowid').fetchall())
     review={'action':'accept-gap-and-continue','attempt_id':ident,'after_event_id':last,
-            'first_event':first,'binding_sha256':digest(binding),'ledger_sha256':digest(hashes),
+            'first_event':first,'binding_sha256':digest(binding),
             'context_sha256':digest(context),'unknown_outcome_preserved':True,
             'gap_delta':None,'new_capture_only':True,'consecutive_rejections':count}
+    if atomic:
+        if not db.in_transaction:
+            raise ValueError('atomic_recovery_requires_transaction')
+        # The retained-original policy validates and writes under the same
+        # BEGIN IMMEDIATE. No review token crosses a transaction boundary.
+        review['review_scope']='same_transaction'
+    else:
+        hashes={}
+        if http_table_exists(db) and db.execute('SELECT 1 FROM capture_http_responses LIMIT 1').fetchone():
+            hashes['capture_http_responses']=digest(db.execute('SELECT rowid,* FROM capture_http_responses ORDER BY rowid').fetchall())
+        for table in ('frames','capture_events','capture_clocks','failures','capture_failure_boundaries','continuous_capture_attempts','continuous_capture_outcomes','capture_continuations','storage_continuations','capture_transfer_timeouts','capture_request_timeouts','capture_interruptions'):
+            hashes[table]=digest(db.execute('SELECT rowid,* FROM '+table+' ORDER BY rowid').fetchall())
+        review['ledger_sha256']=digest(hashes)
     return dict(review,review_sha256=digest(review))
 
 
@@ -590,7 +598,7 @@ def accept_retained_original(db,first,context,ident,ready):
         raise ValueError('retained_original_not_ready')
     if recoverable_timeout(db)!=ident:
         raise ValueError('retained_original_recovery_conflict')
-    review=transfer_review(db,first,context,ident)
+    review=transfer_review(db,first,context,ident,atomic=True)
     return _record_continuation(db,review,ready,transfer_policy_for(evidence))
 
 def _record_continuation(db,review,camera_status,approval_reference):

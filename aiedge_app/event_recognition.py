@@ -234,7 +234,8 @@ class EventRecognition(Recognition):
                         if compact[2] and not (self.store.root/'images'/(source+'.jpg')).is_file():
                             from datetime import datetime,timezone
                             received=db.execute('SELECT received_at FROM frames WHERE camera=? AND frame_id=?',(current['camera'],current['frame_id'])).fetchone()[0]
-                            if (datetime.now(timezone.utc)-datetime.fromisoformat(received)).total_seconds()<75:
+                            if ((datetime.now(timezone.utc)-datetime.fromisoformat(received)).total_seconds()<75
+                                    and not compact_capture.follows_retained_failure(db,event)):
                                 return False
                         if not (compact[2] and (self.store.root/'images'/(source+'.jpg')).is_file()):
                             decision['reader_observed']=compact_capture.fine_mask(compact,source,pipeline,len(self.reader.dials))

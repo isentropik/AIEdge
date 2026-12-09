@@ -35,6 +35,10 @@ def source_hashes(names):
     # The interpretation of existing JPEG observations retains its prior identity.
     extensions = {'9e446c877c2011d8b6007775dcedf54e0a349b9726e893ab1ef9376afea1c3a7': 'e65116e56f36002a77bb4534b146e0e09141653c10398f8f9e3fb2ddbd8c7146', 'a53a1e66cab63ea67ad3a9c7327421419ea76536c05500bb427a1d853ca2bc07': '042c9c890ea7f231e4e9ec0e0da9b6ee737b66784153088cd56683534b630541'}
     hashes={name:hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest() for name in names}
+    # This scheduling-only change admits the same verified crop earlier while
+    # a retained JPEG is queued. Existing requests and bindings stay immutable.
+    if hashes.get('event_recognition.py')=='d55738a8b5f26694d370a3e8d407765608ec9804f6eb8be8cffdf0d8a46b4c92':
+        hashes['event_recognition.py']='48be8eba8c77dfe13523183a53cd5d985fe4662f3c341da1d6e80929e0474c9a'
     # The exact checkpoint implementation changes persistence only. Keep the
     # byte-identified predecessor for already verified meter interpretations.
     if hashes.get('consumption.py')=='48796699d023d965dea312604adbc5ed2239d4d4d671d6be188528a9c0c18783':

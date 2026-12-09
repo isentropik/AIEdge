@@ -101,13 +101,19 @@ class ResumeTests(unittest.TestCase):
             self.worker.nominal_slot = self.clock - readiness_seconds + compact.LIGHT_SETTLE_SECONDS
             return self.worker.collect(clock.monotonic(),interval=interval)
 
-    def test_only_confirmed_original_yields_the_foreground_at_the_next_slot(self):
+    def test_retained_body_and_tail_share_one_bounded_window_after_headers(self):
         for anchor in ('1','0','deferred'):
             with self.subTest(anchor=anchor), self.assertRaises(BodyTimeout) as caught:
                 self.run_capture(fault='timeout', interval=10, anchor=anchor, header_seconds=6, readiness_seconds=2)
             self.assertEqual(caught.exception.evidence.get('original_retained'), True if anchor=='1' else None)
             self.assertEqual(sum(method=='POST' for method,_,_ in self.calls),1)
-            self.assertAlmostEqual(self.clock,1008-compact.SLOT_CLOSE_SECONDS if anchor=='1' else 1030)
+            self.assertAlmostEqual(self.clock,1006+compact.REPLAY_PART_SECONDS if anchor=='1' else 1030)
+
+    def test_late_headers_still_allow_verified_tail_of_same_exposure(self):
+        self.assertTrue(self.run_capture(interval=10, header_seconds=6.45, readiness_seconds=5.98))
+        self.assertEqual([method for method, _, _ in self.calls], ['POST','GET'])
+        with self.store.connect() as db:
+            self.assertEqual(db.execute('SELECT packet FROM compact_exposures').fetchone(), (self.data,))
 
     def test_retention_does_not_hide_integrity_failure(self):
         with self.assertRaises(BodyTimeout) as caught:

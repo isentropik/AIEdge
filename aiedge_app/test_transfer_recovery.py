@@ -33,12 +33,19 @@ class TransferRecoveryTests(unittest.TestCase):
         self.assertEqual(self.worker.transfer_not_before,0)
         ident=self.worker.transfer_attempt
         probes=self.camera.probes
+        with self.store.connect() as db:
+            review=r.transfer_review(db,self.worker.recovery_floor,self.worker.continuation_context(),ident)
+            self.assertIn('ledger_sha256',review)
         self.worker.once()
         self.assertEqual((self.camera.calls,self.camera.probes),(3,probes+1))
         self.assertIsNone(self.worker.transfer_attempt)
         with self.store.connect() as db:
             self.assertTrue(r.continuation_record(db,ident)['unknown_outcome_preserved'])
             self.assertTrue(r.boundary(db,2))
+            saved=json.loads(db.execute('SELECT review_json FROM capture_continuations WHERE attempt_id=?',(ident,)).fetchone()[0])
+            self.assertEqual(saved['review_scope'],'same_transaction')
+            for field in ('binding_sha256','context_sha256','after_event_id','consecutive_rejections','gap_delta'):
+                self.assertEqual(saved[field],review[field])
 
     def test_busy_camera_keeps_retained_exposure_on_hold(self):
         evidence=dict(stage='compact_body',expected_bytes=128,received_bytes=16,

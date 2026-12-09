@@ -79,14 +79,46 @@ class ReadinessRecoveryTests(unittest.TestCase):
         self.worker.once();self.assertTrue(self.worker.stop.is_set())
         self.assertEqual(self.worker.recovery_status()['consecutive_rejections'],3)
         self.assertEqual(self.camera.calls,3)
-    def test_backoff_caps_and_success_resets_only_readiness_counter(self):
+    def test_passive_failure_retries_on_schedule_and_resets_after_success(self):
         delays=[]
         for _ in range(8):
             self.fail_readiness();delays.append(self.worker.readiness_retry_delay)
-        self.assertEqual(delays,[6,12,24,48,60,60,60,60])
+        self.assertEqual(delays,[self.worker.interval]*8)
         self.assertEqual(len(self.rows('failures')),8);self.assertEqual(self.camera.calls,0)
         self.worker.once();self.assertEqual(self.worker.readiness_retry_delay,0)
         self.assertEqual(self.worker.readiness_failures,0);self.assertEqual(len(self.rows('failures')),8)
+
+    def test_three_connect_timeouts_and_unreachable_host_keep_next_slot(self):
+        from test_camera_status import READY
+        clock = Clock()
+        camera = Camera('http://127.0.0.1:1')
+        worker = Collector(self.store,camera,10)
+        started = []
+        def status(device,header_deadline,deadline):
+            started.append(clock())
+            if len(started) <= 3:
+                clock.advance(header_deadline-clock())
+                raise ReadinessTransportError('connecting',TimeoutError())
+            if len(started) == 4:
+                clock.advance(3)
+                raise ReadinessTransportError('connecting',OSError(errno.EHOSTUNREACH,'offline'))
+            return READY
+        record = self.store.fail
+        def fail(*args,**kwargs):
+            clock.advance(.065)
+            return record(*args,**kwargs)
+        def wait(seconds):
+            clock.advance(seconds)
+            if len(started) == 5:
+                worker.stop.set()
+        with patch('camera_status._get_status',side_effect=status), patch('capture.time.monotonic',clock), \
+             patch.object(self.store,'fail',side_effect=fail), patch.object(worker.stop,'wait',side_effect=wait), \
+             patch.object(camera,'capture',side_effect=self.camera.capture):
+            worker.run()
+        self.assertEqual([b-a for a,b in zip(started,started[1:])],[10]*4)
+        self.assertEqual(worker.missed_slots,0)
+        self.assertEqual(len(self.rows('failures')),4)
+        self.assertEqual(self.camera.calls,1)
     def test_scheduler_waits_without_bursting_and_respects_larger_interval(self):
         for interval in (6,30,120):
             with self.subTest(interval=interval),tempfile.TemporaryDirectory() as directory:
@@ -100,7 +132,7 @@ class ReadinessRecoveryTests(unittest.TestCase):
                     waits.append(delay);clock.advance(delay)
                     if len(starts)==4:worker.stop.set()
                 with patch.object(camera,'readiness',side_effect=probe),patch('capture.time.monotonic',clock),patch.object(worker.stop,'wait',side_effect=wait):worker.run()
-                self.assertEqual([b-a for a,b in zip(starts,starts[1:])],[max(interval,d) for d in (6,12,24)])
+                self.assertEqual([b-a for a,b in zip(starts,starts[1:])],[interval]*3)
                 self.assertEqual(camera.calls,1)
                 with store.connect() as db:self.assertEqual(db.execute('SELECT COUNT(*) FROM continuous_capture_attempts').fetchone()[0],1)
                 self.assertTrue(all(d>=0 for d in waits))

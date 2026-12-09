@@ -254,6 +254,12 @@ def read_replay_part(reply, headers, total, length):
     return bytes(data)
 
 
+def retained_body_end(slot_end, headers_at):
+    # The POST has already exposed this frame. Give its body and any verified
+    # range reads one shared window even if the exposure missed its slot.
+    return max(slot_end - SLOT_CLOSE_SECONDS, headers_at + REPLAY_PART_SECONDS)
+
+
 def request(camera,path,*,headers=None,body=None,deadline,limit,timing=None,replay_total=None,slot_end=None):
     values = dict(headers or {})
     if camera.token:
@@ -271,8 +277,9 @@ def request(camera,path,*,headers=None,body=None,deadline,limit,timing=None,repl
             raise OriginalWindowEnded()
         raise TimeoutError('compact_deadline')
     with camera.opener.open(req,timeout=remaining) as reply:
+        headers_at = time.monotonic()
         if timing is not None:
-            timing['headers_at']=time.monotonic()
+            timing['headers_at']=headers_at
             timing['headers_utc']=now()
             if path=='/api/v1/original' and reply.status==200:
                 seq=reply.headers.get('X-AIEdge-Sequence','')
@@ -297,9 +304,7 @@ def request(camera,path,*,headers=None,body=None,deadline,limit,timing=None,repl
             set_deadline = getattr(reply, 'set_body_deadline', None) if replay else None
             retained_slot = slot_end is not None and replay and camera_header(reply.headers, 'X-AIEdge-Anchor') == '1'
             if retained_slot:
-                # The firmware has already queued the JPEG and its proof. Allow
-                # an immediately buffered reply even if the headers arrived late.
-                deadline = min(deadline, max(slot_end - SLOT_CLOSE_SECONDS, time.monotonic() + .1))
+                deadline = min(deadline, retained_body_end(slot_end, headers_at))
             data=bytearray()
             try:
                 while len(data)<expected:
@@ -501,7 +506,7 @@ class CompactCapture:
             retained = slot_end is not None and camera_header(partial.headers, 'X-AIEdge-Anchor') == '1'
             replay_deadline = posted + COMPACT_CYCLE_SECONDS
             if retained:
-                replay_deadline = min(replay_deadline, slot_end - SLOT_CLOSE_SECONDS)
+                replay_deadline = min(replay_deadline, retained_body_end(slot_end, transport['headers_at']))
             if phases is not None:
                 phases['compact_initial_body_s'] = round(replay_start-transport.get('headers_at',posted),3)
             try:
@@ -851,6 +856,19 @@ def evidence(db,event):
         return None
     return db.execute('SELECT packet_sha,original_sha,anchor,pipeline,fine_index,result,result_sha '
                       'FROM compact_exposures WHERE event_id=?',(event,)).fetchone()
+
+
+def follows_retained_failure(db,event):
+    """The earlier failed transfer already queued an original ahead of this anchor."""
+    from capture_recovery import boundary, transfer_record
+    if not boundary(db,event):
+        return False
+    rows=db.execute("""SELECT o.attempt_id FROM continuous_capture_outcomes o
+        JOIN continuous_capture_attempts a USING(attempt_id)
+        JOIN capture_transfer_timeouts t USING(attempt_id)
+        JOIN capture_continuations c USING(attempt_id)
+        WHERE o.outcome='unknown' AND o.event_id IS NULL AND a.after_event_id=?""",(event-1,))
+    return any(transfer_record(db,ident)[0].get('original_retained') is True for ident, in rows)
 
 
 def fine_mask(record,source,pipeline,count):

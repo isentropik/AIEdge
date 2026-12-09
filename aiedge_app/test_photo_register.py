@@ -54,6 +54,29 @@ def dial_faces(upper=0.43, lower=4.43):
 
 
 class FaceTests(unittest.TestCase):
+    def test_inner_tip_pair_requires_independent_evidence_on_both_dials(self):
+        from unittest.mock import patch
+        profile, ref, image, doc = dial_faces()
+        positions = [6.36, 3.407, 5.494, 1.238]
+        upper, lower = (3.385,.105,False), (5.622,.145,True)
+        def fit(first, second, indices=(1,2)):
+            def printed(img, diff, item, guess, error, **options):
+                if options != {'footprint':True}:
+                    return None
+                return first if item is profile['dials'][1] else second
+            with patch('photo_register.read_face',return_value=None), \
+                 patch('photo_register.indexed_tip',return_value=None), \
+                 patch('photo_register.bracketed_tip',side_effect=printed):
+                return hundreds(profile,ref,image,doc,positions,list(indices))
+        self.assertTrue(fit(upper,lower)['bands_ft3'])
+        self.assertEqual(fit(upper,lower,(1,2,3))['bands_ft3'],fit(upper,lower)['bands_ft3'])
+        self.assertIsNone(fit(None,lower,(1,2,3)))
+        self.assertIsNone(fit(upper,lower,(0,1,2,3)))
+        self.assertIsNone(fit(None,lower))
+        self.assertIsNone(fit(upper,None))
+        self.assertIsNone(fit(upper,(5.622,.06,True)))
+        self.assertIsNone(fit((3.2,.1,False),lower))
+
     def test_exposed_tip_requires_both_edges_between_fixed_marks(self):
         y, x = np.indices((270, 270))
         radius = np.hypot(x-135, y-135)/100
