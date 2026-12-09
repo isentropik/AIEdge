@@ -54,6 +54,30 @@ def dial_faces(upper=0.43, lower=4.43):
 
 
 class FaceTests(unittest.TestCase):
+    def test_exposed_tip_requires_both_edges_between_fixed_marks(self):
+        y, x = np.indices((270, 270))
+        radius = np.hypot(x-135, y-135)/100
+        angle = np.arctan2(x-135, 135-y)*5/np.pi
+        item = dict(direction='cw', landmarks=dict(needle_pivot=[135,135],
+                    rim_points=[[135,35],[235,135],[135,235],[35,135]]))
+        marks = (radius > 1) & (radius < 1.15) & (abs((angle+.5) % 1-.5) < .05)
+        reference = np.where(marks, 25., 220.)
+        def needle(pos):
+            return (radius > .88) & (radius < .99) & (abs((angle-pos+5) % 10-5) < .12)
+        def fit(img, ref, guess):
+            return bracketed_tip(img, ref-img, item, guess, .1, outer_tip=True, footprint=True)
+        for pos in (.32, 9.68):
+            image = np.where(needle(pos), 18., reference)
+            middle, width, _ = fit(image, reference, pos)
+            self.assertLess(abs(middle-pos), .025)
+            self.assertGreater(width, .09)
+            self.assertLess(width, .15)
+            self.assertIsNone(fit(image, image, pos))
+            self.assertIsNone(fit(np.where(needle(pos+.30), 18., image), reference, pos))
+            self.assertIsNone(fit(image, np.where(marks & (abs(angle)<.2),220.,reference), pos))
+        touching = np.where(needle(.09), 18., reference)
+        self.assertIsNone(fit(touching, reference, .09))
+
     def test_inner_tip_needs_a_unique_pointer_and_three_stationary_printed_marks(self):
         y, x = np.indices((480,640))
         radius = np.hypot(x-320, y-240)/75
@@ -162,13 +186,14 @@ class FaceTests(unittest.TestCase):
         doc.update(unit='ft3', pipeline_id='a'*64)
         setup = SimpleNamespace(reference=lambda key:reference,
                                 status=lambda:dict(calibration=profile,revision='calibrated'))
-        store = SimpleNamespace(image=lambda key:blob)
+        db = self.enterContext(closing(sqlite3.connect(':memory:')))
+        store = SimpleNamespace(image=lambda key:blob, connect=lambda:db)
         inference = dict(state='estimated', source_sha256=sha, pipeline_id=doc['pipeline_id'],
                          profile='calibrated', dial_positions=[dict(state='estimated',position=value)
                          for value in (2.05, .39, 5.10, 1.8)])
         reader = SimpleNamespace(read_jpeg=lambda image:inference, pipeline_id=doc['pipeline_id'])
         meter = OriginalMeter(store, SimpleNamespace(lock=Lock(),reader=reader), PhotoRegister(store, setup))
-        source = dict(source_sha256=sha)
+        source = dict(source_sha256=sha,event_id=1)
         self.assertTrue(meter.read_bands(doc, source, (Decimal('.85'), Decimal('.95'))))
         self.assertFalse(meter.read_bands(doc, source, (Decimal('1.8'), Decimal('1.9'))))
         inference['profile'] = 'different'

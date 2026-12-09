@@ -1,3 +1,8 @@
+## 0.2.0-dev177
+
+- Recover an absolute reading when a photo shows the full pointer tip between two printed marks and the adjacent dial independently corroborates it. Keep consumption across capture failures unknown.
+- Use the matching fine-dial crop to narrow each feasible register range before selecting a new estimate from a full photo.
+
 ## 0.2.0-dev176
 
 - Publish supported usage from each verified dial crop while the full-register reader processes queued originals. A matching JPEG can narrow the reading for its exposure. Capture gaps and ambiguous turns start new usage intervals.
