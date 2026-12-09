@@ -1,3 +1,7 @@
+## 0.2.0-dev178
+
+- Keep the last verified HA Energy total and its measurement time available while the next scheduled photo is being processed on the same uninterrupted meter track.
+
 ## 0.2.0-dev177
 
 - Recover an absolute reading when a photo shows the full pointer tip between two printed marks and the adjacent dial independently corroborates it. Keep consumption across capture failures unknown.
