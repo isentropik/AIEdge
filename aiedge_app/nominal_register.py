@@ -223,11 +223,15 @@ class AbsolutePublisher:
             display = dict(motion['display'])
             if not current:
                 display['status'] = 'held_at_last_reading'
-        if (energy and current and motion and energy['event'] == display['event_id']
+        if (energy and motion and energy['event'] == display['event_id']
                 and energy['at'] == display['measured_at'] and energy['sha'] == display['source_sha256']
                 and energy['level'] == str(display['value_ft3'])
                 and 0 <= (now-datetime.fromisoformat(energy['at'])).total_seconds() <= max_age):
-            display = dict(display, tracked_gas=tracked_gas.payload(energy))
+            counter = tracked_gas.payload(energy)
+            if current or (counter['value_ft3'] is not None and self.displayed
+                           and self.displayed[0] == key and self.displayed[1].get('tracked_gas') == counter
+                           and tracked_gas.awaiting_accounting(snapshot, motion, self.originals)):
+                display = dict(display, tracked_gas=counter)
         if self.displayed != (key, display):
             output._publish(output.base+'/absolute_nominal', json.dumps(display,allow_nan=False), True)
             self.displayed = key, display

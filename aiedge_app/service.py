@@ -31,7 +31,17 @@ def publication_state(store,recognition,reading_format,consumption,photo_registe
                                                     'estimated', 'within_noise', 'bounded', 'ambiguous')
                          and (after != event or accounted.get('event_id') != event
                               or accounted.get('state') in ('pending', 'recovering')))
+    # A photo can be admitted during these reads. Use the rechecked head for
+    # the processing window, without assigning its time to an older counter.
+    pending_energy_head = None
+    if not blocked and accounted and after is not None:
+        completed = accounted.get('event_id')
+        if (accounted.get('state') in ('pending','recovering') or
+                type(completed) is int and completed < after or
+                event != after and completed == after and accounted.get('observation_accepted') is True):
+            pending_energy_head = after
     snapshot = {'_raw_meter_reading':raw_reading if not blocked and after==event else None,
+            '_pending_energy_head':pending_energy_head,
             '_absolute_anchor_pending':bool(not blocked and after==event and accounted and
                     accounted.get('reason')=='consumption_partial_requires_full_anchor' and
                     type(accounted.get('event_id')) is int and event is not None and accounted['event_id']<event),
