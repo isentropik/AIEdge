@@ -2,9 +2,24 @@
 from datetime import datetime
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 
+from compact_capture import fine_mask, saved_result
 from daily_constraints import number
 from event_observation_read import read_batch
 from observation_support import observed_rows
+
+
+def compact_phase(doc, src, packet):
+    dial = doc['dials'][-1]
+    mask = fine_mask(packet, src['source_sha256'], doc['pipeline_id'], len(doc['dials']))
+    result = saved_result(packet)
+    if packet[4] != dial['index'] or result.get('state') != 'estimated' or observed_rows(result) != mask:
+        return None
+    position = result['dial_positions'][dial['index']]['position']
+    if type(position) not in (int, float) or not 0 <= position < 10:
+        return None
+    scale = number(dial['value_per_revolution']) / 10
+    center, error = number(position) * scale, number(dial['position_error']) * scale
+    return center-error, center+error
 
 
 def full_bands(result, document):

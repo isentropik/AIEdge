@@ -80,13 +80,35 @@ class OriginalMeterTests(unittest.TestCase):
         return dict(state='estimated',source_sha256=sha256(data).hexdigest(),pipeline_id='a'*64,
                     dial_positions=[dict(state='estimated',position=1),dict(state='estimated',position=.04)])
 
-    def receipt(self, event=2, frame=None):
+    def receipt(self, event=2, frame=None, crop_position=None):
         digest = self.samples[event][0]['source_sha256']
+        phase = self.samples[event][1]
+        scale = Decimal(str(self.doc['dials'][-1]['value_per_revolution'])) / 10
+        pos = float(sum(phase) / (2 * scale)) if crop_position is None else crop_position
+        result = json.dumps(dict(state='estimated',source_sha256=digest,pipeline_id='a'*64,
+            compact_packet_sha256='b'*64,dial_positions=[dict(state='unavailable'),dict(state='estimated',position=pos)],
+            observation_support=dict(schema_version=1,source_sha256=digest,pipeline_id='a'*64,observed=[False,True])))
         with self.store.connect() as db:
             db.execute('INSERT INTO compact_exposures VALUES(?,?,?,?,?,?,?,?,?)',
-                       (event,'b'*64,b'',digest,1,'a'*64,1,'{}',''))
+                       (event,'b'*64,b'',digest,1,'a'*64,1,result,sha256(result.encode()).hexdigest()))
             db.execute('INSERT INTO original_receipts VALUES(?,?,?,?,?,?,?)',
                        ('meter',event,frame or str(event),digest,6,'b'*64,event))
+
+    def test_jpeg_anchor_also_intersects_the_saved_crop_on_each_turn(self):
+        self.receipt(2, crop_position=.05)
+        src, phase = self.samples[2]
+        finding = dict(bands_ft3=[['100.01','100.03'],['105.01','105.03']], photo_center_ft3=105)
+        with patch('original_dials.measure',return_value=finding):
+            options, center = self.pub.originals.read_measurement(self.doc,src,phase)
+            self.assertEqual(options,[(Decimal('100.015'),Decimal('100.03')),
+                                      (Decimal('105.015'),Decimal('105.03'))])
+            self.assertEqual(center,Decimal(105))
+            finding['bands_ft3']=[['100.010','100.012']]
+            self.assertEqual(self.pub.originals.read_measurement(self.doc,src,phase),([],None))
+            finding['bands_ft3']=[['100.01','100.03']]
+            with self.store.connect() as db:
+                db.execute("UPDATE compact_exposures SET result_sha='' WHERE event_id=2")
+            self.assertEqual(self.pub.originals.read_measurement(self.doc,src,phase),([],None))
 
     def publish(self, event=4):
         src = self.samples[event][0]

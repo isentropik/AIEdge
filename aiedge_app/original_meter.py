@@ -7,7 +7,7 @@ import json
 from absolute_motion import elapsed_seconds, start, update
 from compact_capture import evidence, saved_result
 from daily_constraints import merge, number, supported
-from dial_travel import advance_band, phases
+from dial_travel import advance_band, compact_phase, phases
 from event_observation_read import read_batch
 from event_selection import digest
 from mqtt_consumption import fresh_range
@@ -207,6 +207,15 @@ class OriginalMeter:
             # The full JPEG and the separately encoded crop describe one exposure.
             turn = number(doc['dials'][-1]['value_per_revolution'])
             options = [band for pair in pairs if (band := advance_band(pair, phase, turn, 0))]
+            if options:
+                # Ordered recognition may have read the JPEG itself. The separately
+                # encoded crop of the same exposure can narrow each surviving turn.
+                with self.store.connect() as db:
+                    packet = evidence(db, source['event_id'])
+                if packet is not None:
+                    crop = compact_phase(doc, source, packet)
+                    if crop is not None:
+                        options = [band for pair in options if (band := advance_band(pair, crop, turn, 0))]
             center = finding.get('photo_center_ft3')
             return options, number(center) if center is not None and options else None
         except (OSError, ValueError, TypeError, IndexError, KeyError, ArithmeticError):

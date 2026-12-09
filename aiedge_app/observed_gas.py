@@ -6,7 +6,8 @@ import json
 import sqlite3
 
 from capture_clock import interval
-from compact_capture import evidence, fine_mask, saved_result
+from compact_capture import evidence
+from dial_travel import compact_phase
 from daily_constraints import merge, number
 from event_observation_read import read_batch
 from observation_support import observed_rows
@@ -20,20 +21,6 @@ from reading_format import validate
 PARTIAL = 'consumption_partial_requires_full_anchor'
 CONFLICT = 'consumption_positions_contradict_bounds'
 MAX_BRANCHES = 128
-
-
-def compact_phase(doc, src, packet):
-    dial = doc['dials'][-1]
-    mask = fine_mask(packet, src['source_sha256'], doc['pipeline_id'], len(doc['dials']))
-    result = saved_result(packet)
-    if packet[4] != dial['index'] or result.get('state') != 'estimated' or observed_rows(result) != mask:
-        return None
-    position = result['dial_positions'][dial['index']]['position']
-    if type(position) not in (int, float) or not 0 <= position < 10:
-        return None
-    scale = number(dial['value_per_revolution']) / 10
-    center, error = number(position) * scale, number(dial['position_error']) * scale
-    return center-error, center+error
 
 
 def receipted(db, doc, head, first, last):

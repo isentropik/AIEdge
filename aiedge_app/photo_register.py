@@ -209,6 +209,7 @@ def bracketed_tip(image, diff, item, guess, error, *, covered_division=False, ou
     mark_radii = (1.04, 1.06, 1.08, 1.10, 1.12) if outer_tip else (1.02, 1.04, 1.06, 1.08)
     values = []
     edges = []
+    sector = None
     for center in (rim.mean(axis=0), np.asarray(mark["needle_pivot"], dtype=float)):
         observed_tip = strokes(center, guess+np.arange(-.50, .501, .005),
                                tip_radii, (.10, .36), True)
@@ -219,6 +220,10 @@ def bracketed_tip(image, diff, item, guess, error, *, covered_division=False, ou
         if covered_division and max(abs(tip-middle) for tip in tips) > .25:
             return None
         left_tick = middle-1 if covered_division else int(np.floor(np.mean(tips)))
+        if footprint and not covered_division:
+            if sector is not None and left_tick != sector:
+                return None
+            sector = left_tick
         span = 2 if covered_division else 1
         marks = []
         for tick in (left_tick, left_tick+span):
@@ -233,16 +238,15 @@ def bracketed_tip(image, diff, item, guess, error, *, covered_division=False, ou
                     return None
                 values.extend(left_tick+span*(tip-lo)/(hi-lo) for tip in tips)
                 if footprint:
-                    # Both centers must place ink over the obscured division.
-                    midpoint = (lo+hi)/2
-                    if not any(left <= midpoint <= right for left, right in observed_tip):
+                    if covered_division and not any(left <= (lo+hi)/2 <= right for left, right in observed_tip):
+                        return None
+                    if not covered_division and not all(lo < left < right < hi for left, right in observed_tip):
                         return None
                     edges.extend(left_tick+span*(edge-lo)/(hi-lo) for pair in observed_tip for edge in pair)
     if np.ptp(values) > error:
         return None
     if footprint:
-        # The tip covers the central index. Its visible ink edges, projected
-        # between the two exposed indices, bound the indication on this face.
+        # Project both visible ink edges between the two exposed indices.
         # Two centers can put the axis on opposite sides of a graduation
         # even while agreeing on which graduation the ink covers.
         side_resolved = max(values) < guess or min(values) > guess
@@ -304,6 +308,7 @@ def hundreds(profile, ref, img, doc, positions, indices):
     indexed = False
     covered = False
     inner_footprint = False
+    between_marks = False
     for j in (len(dials) - 3, len(dials) - 2):
         index = dials[j]["index"]
         item = profile["dials"][index]
@@ -321,6 +326,13 @@ def hundreds(profile, ref, img, doc, positions, indices):
             if fit is None:
                 fit = indexed_upper_footprint(aligned, diff, item, errors[j])
                 inner_footprint = fit is not None
+            if fit is None:
+                # Read the visible ink edges where the shaft merges into the dial face.
+                # Both calibrated centers must see the whole tip between the same two marks.
+                edges = bracketed_tip(aligned, diff, item, positions[j], errors[j], outer_tip=True, footprint=True)
+                if edges is not None:
+                    fit = edges[:2]
+                    between_marks = True
         if j == len(dials)-2:
             indexed_fit = indexed_tip(aligned, diff, item, errors[j])
             if indexed_fit is None:
@@ -355,6 +367,10 @@ def hundreds(profile, ref, img, doc, positions, indices):
     corroborated = all(abs(displacement(f["photo"], f["model"])) <=
                        dials[j]["position_error"] + f["half_spread"]
                        for j, f in zip((-3, -2), details))
+    if between_marks:
+        if not indexed or not corroborated:
+            return None
+        details[0]["method"] = "tip_ink_between_printed_indices"
     accepted = wrapped or (indexed and confirmed[-1] and correction <= 1
                            and (covered or corroborated or correction >= dials[-3]["position_error"]))
     result = feasible_ranges(scales, fitted, errors) if accepted else {"state": "inconsistent"}
