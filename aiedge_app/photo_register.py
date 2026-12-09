@@ -289,11 +289,13 @@ def hundreds(profile, ref, img, doc, positions, indices):
     """Intersect the envelope of both photo fits with every unaffected dial."""
     dials = doc["dials"]
     scales = [row["value_per_revolution"] for row in dials]
+    pair = [d["index"] for d in dials[-3:-1]]
+    fine_in_conflict = len(dials) >= 3 and indices == pair + [dials[-1]["index"]]
     if (
         len(dials) < 4
         or scales[-3:-1] != [10000, 1000]
         or not 0 < scales[-1] < 100
-        or indices != [d["index"] for d in dials[-3:-1]]
+        or (indices != pair and not fine_in_conflict)
     ):
         return None
     shift = translation(ref, img, profile["markers"])
@@ -309,6 +311,7 @@ def hundreds(profile, ref, img, doc, positions, indices):
     covered = False
     inner_footprint = False
     between_marks = False
+    paired_inner_tips = False
     for j in (len(dials) - 3, len(dials) - 2):
         index = dials[j]["index"]
         item = profile["dials"][index]
@@ -333,8 +336,21 @@ def hundreds(profile, ref, img, doc, positions, indices):
                 if edges is not None:
                     fit = edges[:2]
                     between_marks = True
+                else:
+                    # If the outer tip blends into the print, use the inner ink
+                    # only when both neighboring dials independently pass this test.
+                    edges = bracketed_tip(aligned, diff, item, positions[j], errors[j], footprint=True)
+                    if edges is not None:
+                        fit = edges[:2]
+                        paired_inner_tips = True
         if j == len(dials)-2:
-            indexed_fit = indexed_tip(aligned, diff, item, errors[j])
+            if paired_inner_tips:
+                edges = bracketed_tip(aligned, diff, item, positions[j], errors[j], footprint=True)
+                if edges is None:
+                    return None
+                indexed_fit = edges[:2]
+            else:
+                indexed_fit = indexed_tip(aligned, diff, item, errors[j])
             if indexed_fit is None:
                 indexed_fit = bracketed_tip(aligned, diff, item, positions[j], errors[j])
             if indexed_fit is None:
@@ -349,10 +365,14 @@ def hundreds(profile, ref, img, doc, positions, indices):
         if fit is None:
             return None
         angle, spread = fit
+        if paired_inner_tips and abs(displacement(angle, positions[j])) > spread:
+            return None
         confirmed.append(abs(displacement(angle, positions[j])) <= 2 * errors[j] + spread)
         fitted[j] = angle
         errors[j] += spread
         details.append(dict(index=index, model=positions[j], photo=angle, half_spread=spread))
+        if paired_inner_tips:
+            details[-1]["method"] = "inner_tip_edges_between_printed_indices"
     if inner_footprint:
         if not indexed or not all(confirmed):
             return None
@@ -367,6 +387,11 @@ def hundreds(profile, ref, img, doc, positions, indices):
     corroborated = all(abs(displacement(f["photo"], f["model"])) <=
                        dials[j]["position_error"] + f["half_spread"]
                        for j, f in zip((-3, -2), details))
+    # A conflict can implicate the fine dial through its adjacent pointer.
+    # Keep the fine reading and its calibrated error exactly as measured.
+    # Only the two independently fitted, corroborated pointers can change.
+    if fine_in_conflict and not (indexed and corroborated):
+        return None
     if between_marks:
         if not indexed or not corroborated:
             return None

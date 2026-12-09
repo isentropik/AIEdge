@@ -203,8 +203,15 @@ class AbsolutePublisher:
                 record.pop('photo_register',None)
             if motion:
                 record['absolute_motion'] = motion
-            energy = tracked_gas.advance((prior or {}).get('tracked_gas'), motion, current, now, max_age,
+            prior_energy = (prior or {}).get('tracked_gas')
+            energy = tracked_gas.advance(prior_energy, motion, current, now, max_age,
                                          snapshot['format'].get('maximum_rate_per_second'))
+            if not current:
+                energy = tracked_gas.from_interval(energy, snapshot, now, max_age)
+            elif prior_energy and 'relative_value' in prior_energy and energy is not prior_energy:
+                relative = tracked_gas.from_interval(prior_energy, snapshot, now, max_age)
+                if relative['event'] == energy['event'] and relative['sha'] == energy['sha']:
+                    energy = dict(energy,total=relative['total'],status='tracking')
             if energy:
                 record['tracked_gas'] = energy
             if not motion and not record['state']:
@@ -223,7 +230,13 @@ class AbsolutePublisher:
             display = dict(motion['display'])
             if not current:
                 display['status'] = 'held_at_last_reading'
-        if (energy and motion and energy['event'] == display['event_id']
+        observed = snapshot.get('_observed_energy_interval') or {}
+        if (energy and 'relative_value' in energy and energy['event'] == snapshot.get('_timing_event_id')
+                and energy['event'] == observed.get('event_id') and energy['sha'] == observed.get('source_sha256')
+                and energy['at'] == observed.get('captured_at')
+                and 0 <= (now-datetime.fromisoformat(energy['at'])).total_seconds() <= max_age):
+            display = dict(display, tracked_gas=tracked_gas.payload(energy))
+        elif (energy and 'level' in energy and motion and energy['event'] == display['event_id']
                 and energy['at'] == display['measured_at'] and energy['sha'] == display['source_sha256']
                 and energy['level'] == str(display['value_ft3'])
                 and 0 <= (now-datetime.fromisoformat(energy['at'])).total_seconds() <= max_age):

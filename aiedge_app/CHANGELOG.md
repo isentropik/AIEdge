@@ -1,3 +1,13 @@
+## 0.2.0-dev180
+
+- Give late photo bodies and verified range reads one bounded completion window. Verify automatic recovery in its write transaction and record readiness and review times separately.
+- After a retained transfer failure, process the first returning crop without waiting for the queued full photo. Recover the register when two photographed pointers agree and the fine dial still fits. HA Energy can count independently supported movement between later photos. An unresolved transfer contributes no gas.
+
+## 0.2.0-dev179
+
+- After a failed camera connection check, retry on the next scheduled interval and reserve time to record the failure.
+- Recover a meter baseline from two independently bracketed pointer tips in a returning full photo. Start counting Energy on supported intervals after the interruption.
+
 ## 0.2.0-dev178
 
 - Keep the last verified HA Energy total and its measurement time available while the next scheduled photo is being processed on the same uninterrupted meter track.

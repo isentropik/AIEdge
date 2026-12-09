@@ -202,6 +202,7 @@ class MqttOutput:
         self._publish(self.base+'/availability','offline',True)
         self.state='connected';self._reset_dedup()
     def publish_snapshot(self,snapshot):
+        snapshot=dict(snapshot)
         with self.performance.measure('mqtt_publication') as sample:
             sample.outcome=self._publish_snapshot(snapshot)
         if self.output_mode=='gas_consumption' and self.client and self.connected.is_set():
@@ -309,6 +310,7 @@ class MqttOutput:
                 self.observed_error='observed_evidence_unavailable'
                 state=None
         if state and state['format_id']!=validate(document)[1]:state=None
+        snapshot['_observed_energy_interval'] = state if state and state.get('method')=='photo_relative_turn_count' else None
         payload=json.dumps(state,sort_keys=True,allow_nan=False) if state else None
         if payload is None:
             if self.last_payload!='offline':self._publish(self.base+'/availability','offline',True)

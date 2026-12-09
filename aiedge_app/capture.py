@@ -9,6 +9,8 @@ from camera_transport import DeadlineHTTPHandler,DeadlineHTTPSHandler
 from durable_file import sync_directory
 MAX_IMAGE=4*1024*1024
 CAPTURE_IO_DEADLINE=20
+# Allow the failed passive check to be recorded before the next scheduled cycle.
+READINESS_COMMIT_RESERVE_SECONDS = 0.25
 # A delayed JPEG may still be advancing when the header/request budget expires.
 # Count substantial byte progress and bound the entire operation, including headers.
 BODY_PROGRESS_BYTES=512
@@ -334,8 +336,8 @@ class Camera:
     def readiness(self,deadline=None,*,scheduled_stop=None):
         from camera_status import probe
         return probe(self,deadline=deadline,scheduled_stop=scheduled_stop)
-    def scheduled_readiness(self,stop):
-        return self.readiness(scheduled_stop=stop)
+    def scheduled_readiness(self,stop,*,deadline=None):
+        return self.readiness(deadline=deadline,scheduled_stop=stop)
     def reference_capture(self):
         return self.capture(reference=True)
     def capture(self,reference=False,*,deadline=None):
@@ -615,7 +617,8 @@ class Collector:
                     if recovered_ready is not None:
                         readiness = recovered_ready
                     else:
-                        readiness=scheduled(self.shutdown) if scheduled else self.camera.readiness()
+                        deadline = ready_started + self.interval - READINESS_COMMIT_RESERVE_SECONDS
+                        readiness=scheduled(self.shutdown,deadline=deadline) if scheduled else self.camera.readiness()
             except Exception as error:
                 self.camera_state={'state':'unavailable','checked_at':now()}
                 retry_readiness=isinstance(error,ReadinessTransportError)
@@ -761,7 +764,9 @@ class Collector:
                 self.recovery_state='waiting_for_camera'
             elif retry_readiness and attempt is None and reason is None:
                 self.readiness_failures+=1
-                self.readiness_retry_delay=min(60,6*2**min(self.readiness_failures-1,4))
+                # Only a passive GET failed. Check again on the normal cadence.
+                # An uncertain photo request goes through transfer recovery instead.
+                self.readiness_retry_delay=self.interval
                 self.recovery_state='waiting_for_camera'
             elif rejected and reason is None:self.recovery_state='waiting_for_next_slot'
             else:self.recovery_state='held';self.stop.set()
@@ -845,6 +850,7 @@ class Collector:
             if not retained:
                 review=recovery.transfer_review(db,self.recovery_floor,context,self.transfer_attempt)
         retry_started=None
+        probe_started=time.monotonic()
         try:
             with self.store.performance.measure('camera_readiness'):
                 try:
@@ -871,6 +877,7 @@ class Collector:
             self.transfer_not_before=wait_from+max(self.interval,self.readiness_retry_delay)
             self.camera_state={'state':'unavailable','checked_at':now()}
             return
+        self.cycle_phases['recovery_readiness_s']=round(time.monotonic()-probe_started,3)
         self.camera_state=dict(ready,checked_at=now())
         if ready['state']=='busy':
             # The old request may still own the device. Probe only; no POST.
@@ -879,6 +886,7 @@ class Collector:
             self.transfer_not_before=time.monotonic()+max(self.interval,self.readiness_retry_delay)
             return
         if ready['state']!='ready':raise ValueError('transfer_camera_not_ready')
+        review_started=time.monotonic()
         current=self.continuation_context()
         with self.store.lock,self.store.connect() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -891,6 +899,7 @@ class Collector:
                 request=dict(action='accept-gap-and-continue',attempt_id=self.transfer_attempt,
                              review_sha256=review['review_sha256'],approval_reference=recovery.transfer_policy_for(evidence))
                 recovery.accept_continuation(db,self.recovery_floor,current,request,ready,transfer_policy=True)
+        self.cycle_phases['recovery_review_s']=round(time.monotonic()-review_started,3)
         self.transfer_attempt=None
         self.recovery_state='waiting_for_next_slot';self.last_error=None
         self.readiness_failures=0

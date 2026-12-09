@@ -32,13 +32,19 @@ def from_measurement(prior, display, now, max_age, rate):
     if prior:
         previous_at = datetime.fromisoformat(prior["at"])
         seconds = Decimal(str((stamp-previous_at).total_seconds()))
+        if ('relative_value' in prior and seconds==0 and prior['event']==display['event_id']
+                and prior['sha']==display['source_sha256']):
+            # The original refined the very crop already counted by Energy.
+            # Start absolute tracking at that photo without losing the next delta.
+            return dict(identity=identity,at=display['measured_at'],event=display['event_id'],
+                        sha=display['source_sha256'],level=str(level),total=prior['total'],
+                        status=prior['status'],since=prior['since'])
         if seconds <= 0 or display["event_id"] <= prior["event"]:
             return prior
-        delta = level - Decimal(prior["level"])
         # Absolute motion keeps an anchor only while it can propagate every
         # intervening dial observation. A recovered register starts a new anchor.
-        if (identity == prior["identity"] and seconds <= max_age
-                and 0 <= delta <= seconds*Decimal(str(rate))):
+        delta = level - Decimal(prior["level"]) if identity == prior["identity"] else None
+        if delta is not None and seconds <= max_age and 0 <= delta <= seconds*Decimal(str(rate)):
             total += delta
             state = "tracking"
         else:
@@ -52,6 +58,46 @@ def payload(record):
     return dict(value_ft3=record["total"] if record["status"]!="new_baseline" else None,
                 measured_at=record["at"], event_id=record["event"], since=record["since"],
                 status=record["status"], coverage="supported photo intervals only")
+
+
+def from_interval(prior, snapshot, now, max_age):
+    """Count a uniquely supported relative interval while the absolute register is held."""
+    obs = snapshot.get('_observed_energy_interval')
+    if not prior or not obs or obs.get('method') != 'photo_relative_turn_count':
+        return prior
+    head = snapshot.get('_timing_event_id')
+    frame = snapshot.get('latest') or {}
+    doc = snapshot['format']
+    if (obs['event_id'] != head or head <= prior['event'] or obs['source_sha256'] != frame.get('sha256')
+            or obs['captured_at'] != frame.get('captured_at') or obs['format_id'] != validate(doc)[1]
+            or obs['segment_id'] != snapshot.get('_publication_segment_id')):
+        return prior
+    at = datetime.fromisoformat(obs['captured_at'])
+    start = datetime.fromisoformat(obs['last_reset'])
+    previous = datetime.fromisoformat(prior['at'])
+    if not start < at or at <= previous or not 0 <= (now-at).total_seconds() <= max_age:
+        return prior
+    identity = ['relative',obs['format_id'],obs['segment_id'],obs['anchor_event_id'],obs['last_reset']]
+    value = Decimal(str(obs['value']))
+    if not Decimal(0) <= Decimal(str(obs['minimum'])) <= value <= Decimal(str(obs['maximum'])):
+        return prior
+    # Only the difference from an already-counted point in this interval is new.
+    # A later origin can contribute from zero. An overlapping origin starts a
+    # new baseline at this reading, so changing sources cannot count gas twice.
+    delta = Decimal(0)
+    since = at
+    if identity == prior['identity']:
+        delta = value - Decimal(prior['relative_value'])
+        since = previous
+    elif obs['anchor_event_id'] > prior['event'] and start >= previous:
+        delta = value
+        since = start
+    rate = Decimal(str(doc['maximum_rate_per_second']))
+    if not 0 <= delta <= Decimal(str((at-since).total_seconds())) * rate:
+        return prior
+    return dict(identity=identity, at=obs['captured_at'], event=head, sha=obs['source_sha256'],
+                relative_value=str(value), total=str(Decimal(prior['total'])+delta),
+                status='tracking', since=prior['since'])
 
 
 def awaiting_accounting(snapshot, track, originals):

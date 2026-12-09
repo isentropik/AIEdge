@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from nominal_register import AbsolutePublisher
-from tracked_gas import METHOD, advance, from_measurement
+from tracked_gas import METHOD, advance, from_measurement, from_interval
 
 
 def pending_fixture(directory, document, photos):
@@ -47,6 +47,62 @@ class TrackedGasTests(unittest.TestCase):
 
     def step(self, previous, doc, age=0):
         return from_measurement(previous, doc, datetime.fromisoformat(doc["measured_at"])+timedelta(seconds=age),90,0.47)
+
+    def test_relative_interval_counts_only_after_its_origin_and_resumes_once(self):
+        from test_event_recognition import DOC
+        from reading_format import validate
+        doc,fmt=validate(dict(DOC,maximum_rate_per_second=.47))
+        prior=self.step(None,self.measurement(1,0,260000))
+        def sample(event,seconds,amount,origin=3,offset=20):
+            at=(self.start+timedelta(seconds=seconds)).isoformat()
+            sha=str(event).zfill(64)
+            obs=dict(method='photo_relative_turn_count',format_id=fmt,event_id=event,captured_at=at,source_sha256=sha,
+                     segment_id='after',last_reset=(self.start+timedelta(seconds=offset)).isoformat(),
+                     anchor_event_id=origin,value=amount,minimum=0,maximum=amount+.1)
+            return dict(format=doc,latest=dict(sha256=sha,captured_at=at),_timing_event_id=event,
+                        _publication_segment_id='after',_observed_energy_interval=obs)
+        def apply(old,snap):
+            return from_interval(old,snap,self.start+timedelta(seconds=80),90)
+        first=sample(4,30,.25)
+        one=apply(prior,first)
+        self.assertEqual(one['total'],'0.25')
+        self.assertIs(apply(one,first),one)
+        self.assertIs(apply(one,dict(sample(5,40,.4),_publication_segment_id='other')),one)
+        self.assertIs(apply(one,sample(5,40,80)),one)
+        two=apply(one,sample(5,40,.4))
+        self.assertEqual(float(two['total']),.4)
+        refined=self.step(two,self.measurement(5,40,260100,anchor=5))
+        self.assertEqual(refined['total'],two['total'])
+        self.assertEqual(float(self.step(refined,self.measurement(6,50,260101,anchor=5))['total']),1.4)
+        overlap=apply(two,sample(6,50,12,origin=2,offset=10))
+        self.assertEqual(overlap['total'],two['total'])
+        absolute=self.step(overlap,self.measurement(7,60,260100,anchor=7))
+        self.assertEqual(absolute['total'],two['total'])
+        self.assertEqual(float(self.step(absolute,self.measurement(8,70,260101,anchor=7))['total']),1.4)
+
+    def test_normal_mqtt_poll_passes_only_this_polls_observed_interval(self):
+        from test_mqtt_consumption import ConsumptionPublicationTests
+        fixture=ConsumptionPublicationTests()
+        fixture.setUp()
+        snapshot=fixture.s
+        raw=dict(snapshot['consumption'])
+        raw.update(state='unavailable',observation_accepted=False,value=None)
+        snapshot['consumption']=raw
+        sample=dict(method='photo_relative_turn_count',value=.2,minimum=0,maximum=.3,
+                    format_id=raw['format_id'],segment_id=raw['segment_id'],event_id=8,
+                    source_sha256=raw['source_sha256'],captured_at=raw['through_captured_at'],
+                    last_reset=raw['anchor_captured_at'],anchor_event_id=7)
+        with TemporaryDirectory() as temp:
+            output=fixture.worker(temp)
+            self.addCleanup(output.close)
+            output.observed_gas=SimpleNamespace(state=lambda *args:sample)
+            with patch.object(output.gas_sensors.absolute,'publish') as meter:
+                output.publish_snapshot(snapshot)
+                self.assertEqual(meter.call_args.args[2]['_observed_energy_interval'],sample)
+                output.observed_gas=SimpleNamespace(state=lambda *args:None)
+                output.publish_snapshot(snapshot)
+                self.assertIsNone(meter.call_args.args[2]['_observed_energy_interval'])
+                self.assertNotIn('_observed_energy_interval',snapshot)
 
     def test_replayed_readings_gaps_and_unconfirmed_motion(self):
         first=self.measurement(1,0,260000)
