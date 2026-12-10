@@ -118,7 +118,32 @@ def awaiting_accounting(snapshot, track, originals):
         return False
 
 
-def uninterrupted(db, source, head, segment_id):
+def at_relative_origin(snapshot, energy, originals):
+    """A verified ambiguous crossing starts a new interval but adds no consumption."""
+    origin = snapshot.get('_observed_energy_origin')
+    if not origin or not originals or origin.get('method') != 'photo_relative_interval_origin':
+        return False
+    previous, source = origin['previous'], origin['source']
+    segment = snapshot.get('_publication_segment_id')
+    head = snapshot.get('_timing_event_id')
+    frame = snapshot.get('latest') or {}
+    fmt = validate(snapshot['format'])[1]
+    if (source['event_id'] != head or head != energy['event']+1 or previous['event_id'] != energy['event']
+            or previous['source_sha256'] != energy['sha'] or previous['captured_at'] != energy['at']
+            or energy['identity'][:3] != ['relative', fmt, segment] or origin['segment_id'] != segment
+            or source['format_id'] != fmt or source['context_id'] != originals.recognition.observation_context
+            or any(previous[k] != source[k] for k in ('context_id','format_id','camera','clock_id'))
+            or (source['captured_at'],source['source_sha256']) != (frame.get('captured_at'),frame.get('sha256'))):
+        return False
+    try:
+        with originals.store.connect() as db:
+            db.execute('BEGIN')
+            return uninterrupted(db, previous, head, segment, end_source=source)
+    except (sqlite3.Error, OSError):
+        return False
+
+
+def uninterrupted(db, source, head, segment_id, end_source=None):
     segment = db.execute('SELECT first_event FROM consumption_active JOIN consumption_segments USING(segment_id) '
                          'WHERE segment_id=? AND format_id=?', (segment_id, source['format_id'])).fetchone()
     if not segment or segment[0] > source['event_id']:
@@ -136,6 +161,8 @@ def uninterrupted(db, source, head, segment_id):
                       'ORDER BY e.event_id', window).fetchall()
     source_keys = ('event_id','camera','clock_id','monotonic_us','captured_at','source_sha256')
     if len(rows) != head-source['event_id']+1 or rows[0] != tuple(source[k] for k in source_keys):
+        return False
+    if end_source and rows[-1] != tuple(end_source[k] for k in source_keys):
         return False
     fields = ('camera', 'clock_id', 'monotonic_us', 'captured_at')
     clocks = [dict(zip(fields, row[1:5])) for row in rows]

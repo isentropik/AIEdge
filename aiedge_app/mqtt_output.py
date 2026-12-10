@@ -304,7 +304,10 @@ class MqttOutput:
         if state is None and self.output_mode=='gas_consumption' and self.observed_gas:
             import sqlite3
             try:
-                state=self.observed_gas.state(snapshot,max(90,self.interval*3))
+                state=self.observed_gas.state(snapshot,max(90,self.interval*3),None,True)
+                if state and state.get('method') == 'photo_relative_interval_origin':
+                    snapshot['_observed_energy_origin'] = state
+                    state = None
             except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, IndexError, ArithmeticError):
                 # A projection failure must not interrupt the other gas sensors.
                 self.observed_error='observed_evidence_unavailable'

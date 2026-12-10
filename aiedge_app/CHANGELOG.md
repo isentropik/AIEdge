@@ -1,3 +1,8 @@
+## 0.2.0-dev181
+
+- Read the full width of the 10,000 ft³ pointer against its printed marks when its shaft center conflicts with the neighboring dial. Require independent support from the 1,000 ft³ pointer, its fixed graduations and the other dials.
+- Keep the last verified Energy total and measurement time when two consecutive photos leave the turn count ambiguous. Count new movement only after the next supported interval.
+
 ## 0.2.0-dev180
 
 - Give late photo bodies and verified range reads one bounded completion window. Verify automatic recovery in its write transaction and record readiness and review times separately.

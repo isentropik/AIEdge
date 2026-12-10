@@ -231,11 +231,14 @@ class AbsolutePublisher:
             if not current:
                 display['status'] = 'held_at_last_reading'
         observed = snapshot.get('_observed_energy_interval') or {}
-        if (energy and 'relative_value' in energy and energy['event'] == snapshot.get('_timing_event_id')
-                and energy['event'] == observed.get('event_id') and energy['sha'] == observed.get('source_sha256')
-                and energy['at'] == observed.get('captured_at')
+        if (energy and 'relative_value' in energy
                 and 0 <= (now-datetime.fromisoformat(energy['at'])).total_seconds() <= max_age):
-            display = dict(display, tracked_gas=tracked_gas.payload(energy))
+            counter = tracked_gas.payload(energy)
+            measured = (energy['event'] == snapshot.get('_timing_event_id') == observed.get('event_id')
+                        and energy['sha'] == observed.get('source_sha256') and energy['at'] == observed.get('captured_at'))
+            if measured or (self.displayed and self.displayed[0] == key and self.displayed[1].get('tracked_gas') == counter
+                            and tracked_gas.at_relative_origin(snapshot, energy, self.originals)):
+                display = dict(display, tracked_gas=counter)
         elif (energy and 'level' in energy and motion and energy['event'] == display['event_id']
                 and energy['at'] == display['measured_at'] and energy['sha'] == display['source_sha256']
                 and energy['level'] == str(display['value_ft3'])

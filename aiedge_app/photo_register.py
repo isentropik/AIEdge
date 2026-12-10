@@ -168,7 +168,7 @@ def read_face(diff, item, error):
 
 
 def bracketed_tip(image, diff, item, guess, error, *, covered_division=False, outer_tip=False,
-                  footprint=False):
+                  footprint=False, fixed_print=False):
     """Read the moving tip against the two printed divisions on either side."""
     mark = item["landmarks"]
     rim = np.asarray(mark["rim_points"], dtype=float)
@@ -184,7 +184,7 @@ def bracketed_tip(image, diff, item, guess, error, *, covered_division=False, ou
     def strokes(center, angles, radii, widths, moving):
         ray = rays(angles)
         ink = radial_samples(image, center, ray, radii)
-        check_print = outer_tip or footprint
+        check_print = outer_tip or footprint or fixed_print
         change = radial_samples(diff, center, ray, radii) if moving or check_print else None
         if ink is None or (moving or check_print) and change is None:
             return []
@@ -303,6 +303,54 @@ def hundreds(profile, ref, img, doc, positions, indices):
         return None
     aligned = np.roll(img, (-shift[1], -shift[0]), axis=(0, 1))
     diff = ref - aligned
+    shafts = []
+    for dial in dials[-3:-1]:
+        item = profile["dials"][dial["index"]]
+        if (item.get("model") != "main" or item.get("direction") not in ("cw","ccw")
+                or not 0 < dial["position_error"] <= .1):
+            return None
+        shafts.append(read_face(diff, item, dial["position_error"]))
+    original = center_fit(profile, aligned, diff, dials, scales, positions, fine_in_conflict, shafts)
+    if original is not None:
+        return original
+    return footprint_fit(profile, aligned, diff, dials, scales, positions, shafts)
+
+
+def footprint_fit(profile, aligned, diff, dials, scales, positions, shafts):
+    """Resolve a shaft-center conflict using the visible pointer width and fixed graduations."""
+    fitted = list(positions)
+    errors = [float(d["position_error"]) for d in dials]
+    details = []
+    for j, shaft_fit in zip((-3, -2), shafts):
+        index = dials[j]["index"]
+        item = profile["dials"][index]
+        tolerance = errors[j]
+        if shaft_fit is None:
+            return None
+        # The center of the thick upper pointer can disagree at the carry even
+        # when the visible ink spans a feasible position. Both centers and both
+        # stationary graduations must support the ink edges.
+        if j == -3:
+            fit = bracketed_tip(aligned, diff, item, positions[j], tolerance, footprint=True)
+        else:
+            fit = bracketed_tip(aligned, diff, item, positions[j], tolerance, fixed_print=True)
+        if fit is None:
+            return None
+        angle, spread = fit[:2]
+        if (abs(displacement(angle, positions[j])) > tolerance + spread
+                or abs(displacement(angle, shaft_fit[0])) > shaft_fit[1] + spread + tolerance):
+            return None
+        fitted[j] = angle
+        errors[j] += spread
+        details.append(dict(index=index, model=positions[j], photo=angle, half_spread=spread,
+                            method="bracketed_ink_edges" if j == -3 else "bracketed_center"))
+    result = feasible_ranges(scales, fitted, errors)
+    # Visible ink can bound a register without selecting one fine-dial turn.
+    # After a gap, preserve the existing smallest-reachable reading rule.
+    return register_proof(result, details, scales, fitted, indexed=True, prefer_center=False)
+
+
+def center_fit(profile, aligned, diff, dials, scales, positions, fine_in_conflict, shafts):
     fitted = list(positions)
     errors = [float(d["position_error"]) for d in dials]
     confirmed = []
@@ -312,16 +360,9 @@ def hundreds(profile, ref, img, doc, positions, indices):
     inner_footprint = False
     between_marks = False
     paired_inner_tips = False
-    for j in (len(dials) - 3, len(dials) - 2):
+    for j, fit in zip((len(dials) - 3, len(dials) - 2), shafts):
         index = dials[j]["index"]
         item = profile["dials"][index]
-        if (
-            item.get("model") != "main"
-            or item.get("direction") not in ("cw", "ccw")
-            or not 0 < errors[j] <= 0.1
-        ):
-            return None
-        fit = read_face(diff, item, errors[j])
         if j == len(dials)-3:
             upper_shaft = fit
             if fit is None:
@@ -416,6 +457,10 @@ def hundreds(profile, ref, img, doc, positions, indices):
             details[0] = dict(shaft_fit, shaft=shaft_fit["photo"], shaft_half_spread=shaft_fit["half_spread"],
                               photo=fitted[j], half_spread=spread, method="tip_between_printed_indices")
             result = feasible_ranges(scales, fitted, errors)
+    return register_proof(result, details, scales, fitted, indexed)
+
+
+def register_proof(result, details, scales, fitted, indexed, prefer_center=True):
     if result["state"] != "bounded" or result.get("wraps_register"):
         return None
     values = {int(edge // 100) * 100 for band in result["intervals"] for edge in band}
@@ -426,6 +471,7 @@ def hundreds(profile, ref, img, doc, positions, indices):
     if indexed:
         if bands[-1][1] - bands[0][0] >= 100:
             return None
+    if indexed and (prefer_center or len(bands)==1):
         middle = float((bands[0][0]+bands[-1][1])/2)
         phase = fitted[-2]*scales[-2]/10
         proof["photo_center_ft3"] = phase + round((middle-phase)/scales[-2])*scales[-2]
