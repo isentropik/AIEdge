@@ -78,6 +78,15 @@ def seed(source, phase, options, turn, reason, relative=False):
                 minimum='0', published_value='0', relative=relative or not options)
 
 
+def publication(track, output, segment, include_origin):
+    if output or not include_origin or not track or track['start'] != track['head']:
+        return output
+    if track['reason'] == 'ambiguous_turn_count' and track.get('previous_photo'):
+        return dict(method='photo_relative_interval_origin', previous=track['previous_photo'],
+                    source=track['head'], segment_id=segment)
+    return None
+
+
 def prior_paths(track, options, limit, turn):
     """Translate relative origins to every absolute offset allowed by the first register fix."""
     paths = [tuple(map(number, p)) for p in track['paths']]
@@ -126,7 +135,10 @@ def advance(track, source, phase, options, turn, rate, reason=None):
         # The unknown crossing contributes nothing to the next observed interval.
         # All surviving endpoint aliases remain available for the next photo.
         ends = merge((a, b) for _, _, _, a, b in paths)
-        return seed(source, phase, ends, turn, 'ambiguous_turn_count', relative=relative)
+        origin = seed(source, phase, ends, turn, 'ambiguous_turn_count', relative=relative)
+        if origin:
+            origin['previous_photo'] = prior
+        return origin
     # Endpoint error is applied once to each endpoint, independent of sample count.
     # Previously supported lower bounds still constrain the nondecreasing total.
     floor = number(track['minimum'])
@@ -303,12 +315,12 @@ class ObservedGas:
             samples[src['event_id']] = src, phase, opts, basis
         return samples
 
-    def state(self, snapshot, max_age, now=None):
+    def state(self, snapshot, max_age, now=None, include_origin=False):
         doc = snapshot.get('format') or {}
         record = snapshot.get('consumption') or {}
         now = now or datetime.now(timezone.utc)
         if record.get('reason') not in (CONFLICT, PARTIAL):
-            return self.pending(snapshot, max_age, now)
+            return self.pending(snapshot, max_age, now, include_origin)
         if record.get('state') != 'unavailable' or record.get('observation_accepted') is not False:
             return None
         head = endpoint(snapshot, True, True, now, max_age)
@@ -346,7 +358,7 @@ class ObservedGas:
                 if record is not previous:
                     self.save(record)
                 self.last = record
-                return record['output']
+                return publication(record['track'], record['output'], segment, include_origin)
             first = previous['cursor']['event_id']+1 if previous else max(active[0],event-PAGE+1)
             last = min(event, first+PAGE-1)
             bindings = self.bindings(db, doc, head, segment, first, last)
@@ -399,9 +411,9 @@ class ObservedGas:
                      interval_seed=interval_seed,receipt_revision=checked)
         state = self.refine(doc,state,revision)
         self.save(state)
-        return state['output'] if last == event else None
+        return publication(state['track'], state['output'], segment, include_origin) if last == event else None
 
-    def pending(self, snapshot, max_age, now):
+    def pending(self, snapshot, max_age, now, include_origin=False):
         """Read committed crops while the full-register reader waits for a JPEG."""
         latest = snapshot.get('_timing_event_id')
         segment = snapshot.get('_publication_segment_id')
@@ -501,4 +513,4 @@ class ObservedGas:
             track = advance(track,src,phase,options,turn,rate,reason)
             if track:
                 track['basis'] = 'compact'
-        return observation(track,segment,gap,rate)
+        return publication(track, observation(track,segment,gap,rate), segment, include_origin)

@@ -54,6 +54,19 @@ def dial_faces(upper=0.43, lower=4.43):
 
 
 class FaceTests(unittest.TestCase):
+    def test_broad_pointer_does_not_choose_between_fine_dial_turns(self):
+        from decimal import Decimal
+        from photo_register import register_proof
+        from absolute_motion import start
+        bands = [(Decimal('121.80')+turn,Decimal('121.90')+turn) for turn in (0,5,10,15)]
+        result = dict(state='bounded',intervals=bands)
+        proof = register_proof(result,[],[10000,1000,5],[1.1,1.32,3.7],True,prefer_center=False)
+        self.assertEqual(len(proof['bands_ft3']),4)
+        self.assertNotIn('photo_center_ft3',proof)
+        source = dict(event_id=2,source_sha256='a'*64,captured_at=datetime.now(timezone.utc).isoformat())
+        track = start(source,bands,Decimal(118),previous=Decimal(118),limit=Decimal(25))
+        self.assertEqual(Decimal(track['display']['value_ft3']),bands[0][0])
+
     def test_inner_tip_pair_requires_independent_evidence_on_both_dials(self):
         from unittest.mock import patch
         profile, ref, image, doc = dial_faces()

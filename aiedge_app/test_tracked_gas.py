@@ -148,6 +148,38 @@ class TrackedGasTests(unittest.TestCase):
                     self.assertFalse(uninterrupted(db,sources[1],3,'segment'))
                     db.execute('ROLLBACK TO test_change')
 
+    def test_ambiguous_origin_preserves_only_an_adjacent_verified_counter(self):
+        from decimal import Decimal
+        from observed_gas import advance as follow, publication
+        from tracked_gas import at_relative_origin
+        doc = dict(version=1,pipeline_id='a'*64,unit='ft3',maximum_rate_per_second=.47,
+                   dials=[dict(index=0,value_per_revolution=5,position_error=.1)])
+        photos = [dict(event_id=i,frame_id=str(i),captured_at=(self.start+timedelta(seconds=12*i)).isoformat(),
+                       received_at=self.start.isoformat(),sha256=str(i).zfill(64)) for i in (1,2)]
+        with TemporaryDirectory() as tmp:
+            sources, originals = pending_fixture(tmp,doc,photos)
+            prev, src = sources[1], sources[2]
+            phase = (Decimal('.95'),Decimal('1.05'))
+            def step(track, source, reason=None):
+                return follow(track,source,phase,[],Decimal(5),Decimal('.47'),reason)
+            last = step(None,prev)
+            ambiguous = step(last,src)
+            self.assertIsNone(publication(ambiguous,None,'segment',False))
+            origin = publication(ambiguous,None,'segment',True)
+            for cause in ('capture_failure','observation_discontinuity','inconsistent_observations'):
+                self.assertIsNone(publication(step(last,src,cause),None,'segment',True))
+            snapshot = dict(format=doc,_publication_segment_id='segment',_timing_event_id=2,
+                            latest=photos[1],_observed_energy_origin=origin)
+            energy = dict(event=1,at=prev['captured_at'],sha=prev['source_sha256'],
+                          identity=['relative',prev['format_id'],'segment',0,self.start.isoformat()])
+            self.assertTrue(at_relative_origin(snapshot,energy,originals))
+            for field, value in [('source_sha256','x'),('clock_id','other'),('monotonic_us',0),('context_id','other')]:
+                counterfeit = dict(origin,source=dict(src,**{field:value}))
+                self.assertFalse(at_relative_origin(dict(snapshot,_observed_energy_origin=counterfeit),energy,originals))
+            with originals.store.connect() as db:
+                db.execute("INSERT INTO capture_failure_boundaries VALUES(1,1,'camera_timeout','unknown')")
+            self.assertFalse(at_relative_origin(snapshot,energy,originals))
+
     def test_mqtt_retry_and_restart_count_a_photo_once(self):
         with TemporaryDirectory() as folder:
             path=Path(folder)/"mqtt.sqlite3"
