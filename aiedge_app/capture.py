@@ -87,8 +87,6 @@ class Store:
         self.performance=Timings()
         sync_directory(self.root)
         with self.connect() as db:
-            if db.execute('PRAGMA journal_mode=WAL').fetchone() != ('wal',):
-                raise sqlite3.OperationalError('capture_ledger_requires_wal')
             db.execute('BEGIN IMMEDIATE')
             db.execute('CREATE TABLE IF NOT EXISTS frames(camera TEXT,frame_id TEXT,captured_at TEXT,received_at TEXT,sha256 TEXT,bytes INTEGER,training_allowed INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(camera,frame_id))')
             db.execute('CREATE TABLE IF NOT EXISTS failures(received_at TEXT,error TEXT)')
@@ -121,6 +119,11 @@ class Store:
                 raise sqlite3.DatabaseError('capture_event_without_frame')
             if db.execute('SELECT 1 FROM capture_clocks c LEFT JOIN frames f ON f.camera=c.camera AND f.frame_id=c.frame_id WHERE f.camera IS NULL LIMIT 1').fetchone():
                 raise sqlite3.DatabaseError('capture_clock_without_frame')
+            # Changing journal mode rewrites the file header, even if a later
+            # schema check fails. Finish validation before enabling WAL.
+            db.commit()
+            if db.execute('PRAGMA journal_mode=WAL').fetchone() != ('wal',):
+                raise sqlite3.OperationalError('capture_ledger_requires_wal')
     @contextmanager
     def connect(self):
         db=sqlite3.connect(self.root/'captures.sqlite3',timeout=10)
