@@ -78,6 +78,8 @@ def from_interval(prior, snapshot, now, max_age):
     if not start < at or at <= previous or not 0 <= (now-at).total_seconds() <= max_age:
         return prior
     identity = ['relative',obs['format_id'],obs['segment_id'],obs['anchor_event_id'],obs['last_reset']]
+    if obs.get('basis') == 'committed_dial_crops':
+        identity.append(obs['basis'])
     value = Decimal(str(obs['value']))
     if not Decimal(0) <= Decimal(str(obs['minimum'])) <= value <= Decimal(str(obs['maximum'])):
         return prior
@@ -90,6 +92,10 @@ def from_interval(prior, snapshot, now, max_age):
         delta = value - Decimal(prior['relative_value'])
         since = previous
     elif obs['anchor_event_id'] > prior['event'] and start >= previous:
+        delta = value
+        since = start
+    elif (obs['anchor_event_id'] == prior['event'] and start == previous
+          and obs.get('anchor_source_sha256') == prior['sha']):
         delta = value
         since = start
     rate = Decimal(str(doc['maximum_rate_per_second']))
@@ -128,17 +134,19 @@ def at_relative_origin(snapshot, energy, originals):
     head = snapshot.get('_timing_event_id')
     frame = snapshot.get('latest') or {}
     fmt = validate(snapshot['format'])[1]
-    if (source['event_id'] != head or head != energy['event']+1 or previous['event_id'] != energy['event']
-            or previous['source_sha256'] != energy['sha'] or previous['captured_at'] != energy['at']
-            or energy['identity'][:3] != ['relative', fmt, segment] or origin['segment_id'] != segment
+    checkpoint = previous if previous['event_id']==energy['event'] else origin.get('hold_from')
+    if (not checkpoint or checkpoint['event_id'] != energy['event'] or previous['event_id']+1 != head
+            or not 0 < head-energy['event'] <= 64 or source['event_id'] != head
+            or checkpoint['source_sha256'] != energy['sha'] or datetime.fromisoformat(checkpoint['captured_at']) != datetime.fromisoformat(energy['at'])
+            or ('level' not in energy and energy['identity'][:3] != ['relative', fmt, segment]) or origin['segment_id'] != segment
             or source['format_id'] != fmt or source['context_id'] != originals.recognition.observation_context
-            or any(previous[k] != source[k] for k in ('context_id','format_id','camera','clock_id'))
+            or any(checkpoint[k] != source[k] or previous[k] != source[k] for k in ('context_id','format_id','camera','clock_id'))
             or (source['captured_at'],source['source_sha256']) != (frame.get('captured_at'),frame.get('sha256'))):
         return False
     try:
         with originals.store.connect() as db:
             db.execute('BEGIN')
-            return uninterrupted(db, previous, head, segment, end_source=source)
+            return uninterrupted(db, checkpoint, head, segment, end_source=source)
     except (sqlite3.Error, OSError):
         return False
 

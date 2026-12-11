@@ -41,6 +41,7 @@ def publication_state(store,recognition,reading_format,consumption,photo_registe
                 event != after and completed == after and accounted.get('observation_accepted') is True):
             pending_energy_head = after
     snapshot = {'_raw_meter_reading':raw_reading if not blocked and after==event else None,
+            '_energy_crop_head':event if not blocked and after==event else None,
             '_pending_energy_head':pending_energy_head,
             '_absolute_anchor_pending':bool(not blocked and after==event and accounted and
                     accounted.get('reason')=='consumption_partial_requires_full_anchor' and

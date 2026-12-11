@@ -87,6 +87,8 @@ class Store:
         self.performance=Timings()
         sync_directory(self.root)
         with self.connect() as db:
+            if db.execute('PRAGMA journal_mode=WAL').fetchone() != ('wal',):
+                raise sqlite3.OperationalError('capture_ledger_requires_wal')
             db.execute('BEGIN IMMEDIATE')
             db.execute('CREATE TABLE IF NOT EXISTS frames(camera TEXT,frame_id TEXT,captured_at TEXT,received_at TEXT,sha256 TEXT,bytes INTEGER,training_allowed INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(camera,frame_id))')
             db.execute('CREATE TABLE IF NOT EXISTS failures(received_at TEXT,error TEXT)')
@@ -261,7 +263,19 @@ class Store:
         return row[0],dict(zip(('captured_at','received_at','sha256'),row[1:]))
     def publication_blocked(self,event):
         import capture_recovery
-        with self.lock,self.connect() as db:return capture_recovery.publication_blocked(db,event or 0,getattr(self,'active_capture_attempt',None))
+        with self.connect() as db:
+            with self.lock:
+                db.execute('BEGIN')
+                if capture_recovery.boundary(db,(event or 0)+1):
+                    return True
+                active = getattr(self,'active_capture_attempt',None)
+                revision = self.admission.clock(db)
+                if revision is not None and (revision == self.admission.checked or
+                        active is not None and self.admission.inflight == (active,revision)):
+                    return False
+            # An unverified revision needs a ledger scan. The read snapshot is
+            # pinned, so the scan can release the capture worker's Python lock.
+            return capture_recovery.unresolved(db,active)
     def capture_timing(self):
         """Newest acquisition and immediately preceding acquisition of that camera.
 
@@ -784,8 +798,11 @@ class Collector:
             at=datetime.fromisoformat(stamp)
             if at.tzinfo is None:raise ValueError('capture_gap_time_invalid')
             with self.store.lock,self.store.connect() as db:
+                # A durable file already marks the failed slot. A second writer
+                # wait here would consume the next slot before it even starts.
+                db.execute('PRAGMA busy_timeout=0')
                 db.execute('BEGIN IMMEDIATE')
-                reason,_=capture_recovery.readiness(db,self.recovery_floor)
+                reason=capture_recovery.admission_reason(db,self.recovery_floor,history=self.store.admission)
                 if reason:raise ValueError(reason)
                 row=db.execute('SELECT e.event_id,f.received_at FROM capture_events e JOIN frames f USING(camera,frame_id) '
                                'ORDER BY e.event_id DESC LIMIT 1').fetchone()

@@ -246,7 +246,8 @@ class AbsolutePublisher:
             counter = tracked_gas.payload(energy)
             if current or (counter['value_ft3'] is not None and self.displayed
                            and self.displayed[0] == key and self.displayed[1].get('tracked_gas') == counter
-                           and tracked_gas.awaiting_accounting(snapshot, motion, self.originals)):
+                           and (tracked_gas.at_relative_origin(snapshot, energy, self.originals)
+                                or tracked_gas.awaiting_accounting(snapshot, motion, self.originals))):
                 display = dict(display, tracked_gas=counter)
         if self.displayed != (key, display):
             output._publish(output.base+'/absolute_nominal', json.dumps(display,allow_nan=False), True)

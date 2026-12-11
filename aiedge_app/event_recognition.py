@@ -212,11 +212,14 @@ class EventRecognition(Recognition):
         with self.lock:
             pipeline=self.reader.pipeline_id;context=self.observation_context
             with self.store.connect() as db:
-                db.execute('BEGIN IMMEDIATE')
+                # Only the request insert needs the writer. If a capture commits
+                # during validation, SQLite refuses to promote the old snapshot.
+                db.execute('BEGIN')
                 row=db.execute('SELECT e.event_id FROM capture_events e WHERE e.event_id>=? AND NOT EXISTS(SELECT 1 FROM event_recognition_bindings b WHERE b.event_id=e.event_id AND b.pipeline=? AND b.context=?) ORDER BY e.event_id LIMIT 1',(self.observation_first_event,pipeline,context)).fetchone()
                 if not row:return False
                 event=row[0];request=self._request(db,event)
-                if request is None:
+                created = request is None
+                if created:
                     current=self._event(db,event)
                     prior=db.execute('SELECT event_id FROM event_recognition_bindings WHERE pipeline=? AND context=? AND event_id<? ORDER BY event_id DESC LIMIT 1',(pipeline,context,event)).fetchone()
                     feedback=self._feedback(db,prior[0]) if prior else None
@@ -244,7 +247,8 @@ class EventRecognition(Recognition):
                              'observation_eligibility':{'certificate':certificate,'certificate_sha256':digest(certificate)}}
                     encoded_request=encoded(request);check(len(encoded_request.encode())<=MAX_REQUEST_BYTES,'event_request_too_large')
                     db.execute('INSERT INTO event_recognition_requests VALUES(?,?,?,?,?)',(event,pipeline,context,encoded_request,digest(request)))
-                    self._restart_pending=False
+            if created:
+                self._restart_pending=False
             # Request transaction closed and durable BEFORE source image or model call.
             mask=request['reader_observed'];source=request['event']['source_sha256']
             with self.store.connect() as db:result=self._cache(db,source,mask)
@@ -267,7 +271,7 @@ class EventRecognition(Recognition):
                     db.execute('INSERT OR IGNORE INTO event_recognition_cache VALUES(?,?,?,?,?,?)',(source,pipeline,digest(mask),encoded(mask),raw,digest(result)))
                     result=self._cache(db,source,mask)
             with self.store.connect() as db:
-                db.execute('BEGIN IMMEDIATE');saved=self._request(db,event);check(saved==request,'event_request_changed_during_inference')
+                db.execute('BEGIN');saved=self._request(db,event);check(saved==request,'event_request_changed_during_inference')
                 binding=(event,pipeline,context,source,digest(mask),digest(result),digest(request))
                 db.execute('INSERT OR IGNORE INTO event_recognition_bindings VALUES(?,?,?,?,?,?,?)',binding)
                 actual=db.execute('SELECT event_id,pipeline,context,source_sha,mask_sha,result_sha,request_sha FROM event_recognition_bindings WHERE event_id=? AND pipeline=? AND context=?',(event,pipeline,context)).fetchone()
@@ -283,5 +287,10 @@ class EventRecognition(Recognition):
                 self.last_error=None
             except (ValueError,TypeError,KeyError,RecursionError):
                 self.last_error='event_recognition_saved_state_invalid';blocked=True
+            except sqlite3.OperationalError as error:
+                if (getattr(error,'sqlite_errorcode',0) or 0)&255 == sqlite3.SQLITE_BUSY:
+                    self.stop.wait(.1)
+                else:
+                    self.last_error='event_recognition_storage_unavailable';self.stop.wait(5)
             except (OSError,sqlite3.Error):
                 self.last_error='event_recognition_storage_unavailable';self.stop.wait(5)

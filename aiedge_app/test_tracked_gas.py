@@ -173,6 +173,8 @@ class TrackedGasTests(unittest.TestCase):
             energy = dict(event=1,at=prev['captured_at'],sha=prev['source_sha256'],
                           identity=['relative',prev['format_id'],'segment',0,self.start.isoformat()])
             self.assertTrue(at_relative_origin(snapshot,energy,originals))
+            absolute = dict(energy,level='263801.64',identity=[1,'anchor',self.start.isoformat()])
+            self.assertTrue(at_relative_origin(snapshot,absolute,originals))
             for field, value in [('source_sha256','x'),('clock_id','other'),('monotonic_us',0),('context_id','other')]:
                 counterfeit = dict(origin,source=dict(src,**{field:value}))
                 self.assertFalse(at_relative_origin(dict(snapshot,_observed_energy_origin=counterfeit),energy,originals))

@@ -1,5 +1,5 @@
 """Optional HA MQTT output. No image uploads or commands to the camera."""
-import hashlib,json,math,os,re,ssl,threading,time,urllib.request,uuid
+import hashlib,json,math,os,re,sqlite3,ssl,threading,time,urllib.request,uuid
 from datetime import datetime,timezone
 from pathlib import Path
 import paho.mqtt.client as mqtt
@@ -302,7 +302,6 @@ class MqttOutput:
         state=(fresh_state if self.output_mode=='reading' else fresh_consumption)(snapshot,max(90,self.interval*3))
         self.observed_error=None
         if state is None and self.output_mode=='gas_consumption' and self.observed_gas:
-            import sqlite3
             try:
                 state=self.observed_gas.state(snapshot,max(90,self.interval*3),None,True)
                 if state and state.get('method') == 'photo_relative_interval_origin':
@@ -314,6 +313,15 @@ class MqttOutput:
                 state=None
         if state and state['format_id']!=validate(document)[1]:state=None
         snapshot['_observed_energy_interval'] = state if state and state.get('method')=='photo_relative_turn_count' else None
+        if (self.observed_gas and snapshot.get('_energy_crop_head') is not None and
+                not snapshot['_observed_energy_interval'] and not snapshot.get('_observed_energy_origin')):
+            try:
+                crop = self.observed_gas.energy_crops(snapshot,max(90,self.interval*3))
+                if crop:
+                    field = '_observed_energy_origin' if crop['method']=='photo_relative_interval_origin' else '_observed_energy_interval'
+                    snapshot[field] = crop
+            except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, IndexError, ArithmeticError):
+                self.observed_error='observed_evidence_unavailable'
         payload=json.dumps(state,sort_keys=True,allow_nan=False) if state else None
         if payload is None:
             if self.last_payload!='offline':self._publish(self.base+'/availability','offline',True)

@@ -164,6 +164,67 @@ class ObservedGas:
         self.path = checkpoint
         self.last = None
         self.refinement = None
+        self.energy_track = None
+        self.energy_key = None
+
+    def energy_crops(self, snapshot, max_age, now=None):
+        """Measure fine-dial travel when the register cannot resolve a current level."""
+        doc = snapshot.get('format') or {}
+        head = snapshot.get('_energy_crop_head')
+        segment = snapshot.get('_publication_segment_id')
+        if type(head) is not int or head != snapshot.get('_timing_event_id') or not segment or doc.get('unit') != 'ft3':
+            return None
+        frame = snapshot.get('latest') or {}
+        stamp = datetime.fromisoformat(frame['captured_at'])
+        if stamp.tzinfo is None or not 0 <= ((now or datetime.now(timezone.utc))-stamp).total_seconds() <= max_age:
+            return None
+        fmt = validate(doc)[1]
+        context = self.originals.recognition.observation_context
+        with self.originals.store.connect() as db:
+            db.execute('BEGIN')
+            active = db.execute('SELECT s.first_event, c.first_event FROM consumption_segments s '
+                'JOIN consumption_active USING(segment_id) JOIN event_selection_contexts c ON c.format_id=s.format_id '
+                'WHERE s.segment_id=? AND s.format_id=? AND c.context=? AND c.pipeline=?',
+                (segment,fmt,context,doc['pipeline_id'])).fetchone()
+            if not active or db.execute('SELECT MAX(event_id) FROM capture_events').fetchone()[0] != head:
+                return None
+            cut = db.execute('SELECT MAX(after_event_id) FROM capture_failure_boundaries WHERE after_event_id<=?',(head,)).fetchone()[0]
+            if cut == head:
+                return None
+            key = segment, fmt, context, cut
+            track = self.energy_track if key == self.energy_key else None
+            first = max(*active,(cut or 0)+1,head-PAGE+1)
+            if track and first <= track['head']['event_id'] <= head:
+                first = track['head']['event_id']+1
+            else:
+                track = None
+            rows = db.execute('SELECT e.event_id,e.camera,k.clock_id,k.monotonic_us,f.captured_at,f.sha256 '
+                'FROM capture_events e JOIN frames f USING(camera,frame_id) JOIN capture_clocks k USING(camera,frame_id) '
+                'WHERE e.event_id BETWEEN ? AND ? ORDER BY e.event_id',(first,head)).fetchall()
+            packets = [(row,evidence(db,row[0])) for row in rows]
+        fields = ('event_id','camera','clock_id','monotonic_us','captured_at','source_sha256')
+        turn = number(doc['dials'][-1]['value_per_revolution'])
+        rate = number(doc['maximum_rate_per_second'])
+        for row,packet in packets:
+            src = dict(zip(fields,row),format_id=fmt,context_id=context)
+            phase = compact_phase(doc,src,packet) if packet else None
+            previous_origin = track.get('energy_hold_from') if track else None
+            track = advance(track,src,phase,[],turn,rate) if phase else None
+            if track:
+                track.pop('energy_hold_from',None)
+                if track.get('previous_photo') and track['start'] == track['head'] and track['reason']=='ambiguous_turn_count':
+                    track['energy_hold_from'] = previous_origin or track['previous_photo']
+        if not track or (track['head']['event_id'],track['head']['captured_at'],track['head']['source_sha256']) != (
+                head,frame['captured_at'],frame['sha256']):
+            return None
+        self.energy_key,self.energy_track = key,track
+        gap = dict(reason='capture_failure',first_event=cut+1,delta=None) if cut is not None else None
+        result = publication(track,observation(track,segment,gap,rate),segment,True)
+        if result and result['method']=='photo_relative_interval_origin':
+            result['hold_from'] = track['energy_hold_from']
+        if result and result['method']=='photo_relative_turn_count':
+            result.update(basis='committed_dial_crops',anchor_source_sha256=track['start']['source_sha256'])
+        return result
 
     def refine(self, doc, record, revision):
         """Apply newly received originals to the still-open interval, one page per poll."""

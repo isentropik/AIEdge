@@ -1,3 +1,9 @@
+## 0.2.0-dev182
+
+- Read and validate recognition evidence without reserving the capture database writer. If capture changes the snapshot, recognition retries from committed evidence.
+- Reuse the verified capture ledger revision when checking publication. A failed capture still leaves a durable gap and can resume at a later scheduled slot.
+- Use verified fine-dial travel for Energy while the absolute register is held after a full reading. Keep the original measurement time when successive crops leave a turn unresolved.
+
 ## 0.2.0-dev181
 
 - Read the full width of the 10,000 ft³ pointer against its printed marks when its shaft center conflicts with the neighboring dial. Require independent support from the 1,000 ft³ pointer, its fixed graduations and the other dials.
