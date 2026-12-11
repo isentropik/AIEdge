@@ -153,6 +153,7 @@ class AbsolutePublisher:
     def __init__(self, path):
         self.path = path
         self.repair_checked = False
+        self.position_checked = False
         self.originals = None
         self.sent = None
         self.displayed = None
@@ -169,6 +170,20 @@ class AbsolutePublisher:
                 # A rejected one-time repair must leave normal publication and capture running.
                 print('Absolute meter repair rejected:', type(exc).__name__, flush=True)
         key = output.config['unique_id']
+        if not self.position_checked:
+            from register_repair import apply_verified_position
+            try:
+                result = apply_verified_position(self.path, key, snapshot['format'])
+                self.position_checked = True
+                if result != 'no_request':
+                    print('Archived absolute position:', result, flush=True)
+            except sqlite3.OperationalError as exc:
+                if (getattr(exc, 'sqlite_errorcode', 0) & 255) not in (sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_BUSY):
+                    self.position_checked = True
+                    print('Archived absolute position rejected:', type(exc).__name__, flush=True)
+            except (ValueError, OSError, KeyError, TypeError, ArithmeticError) as exc:
+                self.position_checked = True
+                print('Archived absolute position rejected:', type(exc).__name__, flush=True)
         now = datetime.now(timezone.utc)
         max_age = max(90, getattr(output, 'interval', 0) * 3)
         meter_snapshot, meter_obs = snapshot, obs
@@ -196,6 +211,14 @@ class AbsolutePublisher:
             coarse, fresh = photo_projection(prior, record, reason, snapshot, now, max_age)
             motion, current = project(prior, record, reason, meter_snapshot, meter_obs, getattr(output, 'daily', None), now, max_age,
                                       originals=self.originals)
+            recover_through = ((prior or {}).get('absolute_motion') or {}).get('recover_through_event')
+            if motion and recover_through:
+                motion = dict(motion)
+                if current and motion['display']['event_id'] >= recover_through:
+                    motion.pop('recover_through_event',None)
+                else:
+                    motion['recover_through_event'] = recover_through
+                    current = False
             record = dict(record)
             if coarse:
                 record['photo_register'] = coarse
@@ -230,6 +253,9 @@ class AbsolutePublisher:
             display = dict(motion['display'])
             if not current:
                 display['status'] = 'held_at_last_reading'
+            if motion.get('recover_through_event'):
+                display = dict(value_ft3=None,event_id=None,source_sha256=None,measured_at=None,
+                               status='unavailable',reason='recovering_archived_position')
         observed = snapshot.get('_observed_energy_interval') or {}
         if (energy and 'relative_value' in energy
                 and 0 <= (now-datetime.fromisoformat(energy['at'])).total_seconds() <= max_age):

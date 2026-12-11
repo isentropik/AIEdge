@@ -61,6 +61,37 @@ class Store:
 
 
 class AbsoluteMotionTests(unittest.TestCase):
+    def test_archive_floor_filters_disjoint_turns_before_choosing_the_nominal(self):
+        opts = [(D(n),D(n)+D('.1')) for n in ('49.91','54.91','59.91')]
+        for center in (None, D('50')):
+            track = motion.start(source(9),opts,D('10'),previous=D('10'),limit=D('100'),
+                                 photo_center=center,verified_minimum=D('56.20'))
+            self.assertEqual(track['band'],['59.91','60.01'])
+            self.assertEqual(track['outer'],track['band'])
+            self.assertGreaterEqual(D(track['display']['value_ft3']),D('59.91'))
+        self.assertIsNone(motion.start(source(9),opts,D(0),verified_minimum=D(61)))
+
+    def test_verified_minimum_follows_the_lowest_possible_turn_across_restart(self):
+        opts = [(D('20.0'),D('20.1')),(D('25.0'),D('25.1'))]
+        track = motion.start(source(1),opts,D(0),photo_center=D('25.05'),verified_minimum=D(20))
+        resumed = json.loads(json.dumps(track))
+        step = motion.advance(resumed,source(2),phase('.2'),D(5),D(1),None)
+        self.assertEqual(D(step['verified_minimum_ft3']),D('20.2'))
+        self.assertEqual(D(step['level']),D('25.2'))
+
+    def test_position_repair_at_a_counted_exposure_keeps_its_next_energy_delta(self):
+        from tracked_gas import from_measurement
+        track = motion.start(source(1),[phase('59.9')],D('59.9'),previous=D('59.9'),limit=D(1))
+        point = track['display']
+        prior = dict(at=point['measured_at'],event=1,sha=point['source_sha256'],
+                     level='49.9',total='123',since=point['measured_at'],status='tracking',
+                     identity=['position_repair','test'])
+        rebased = from_measurement(prior,point,datetime.fromisoformat(point['measured_at']),90,D('.4'))
+        self.assertEqual((rebased['total'],rebased['level']),('123','59.9'))
+        step = motion.advance(track,source(2),phase('.1'),D(5),D(1),None)['display']
+        after = from_measurement(rebased,step,datetime.fromisoformat(step['measured_at']),90,D('.4'))
+        self.assertEqual(D(after['total']),D('123.2'))
+
     def test_photo_center_selects_a_reachable_band_without_discarding_uncertainty(self):
         opts = [(D(n),D(n)+D('.1')) for n in ('100','105','110','115')]
         def select(center, floor, limit):
