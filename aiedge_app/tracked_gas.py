@@ -5,19 +5,65 @@ from decimal import Decimal
 
 from absolute_motion import METHOD, matches_measurement
 from capture_clock import interval
+from dial_travel import phases
+from nominal_motion import step
 from reading_format import validate
 
 
-def advance(prior, track, current, now, max_age, rate):
+def advance(prior, track, current, now, max_age, rate, *, store=None, document=None):
     if not current or not track or rate is None:
         return prior
     display = track["display"]
     if track.get("needs_confirmation") or not matches_measurement(display,track["source"]):
         return prior
-    return from_measurement(prior, display, now, max_age, rate)
+    return from_measurement(prior, display, now, max_age, rate, store=store, document=document)
 
 
-def from_measurement(prior, display, now, max_age, rate):
+def dial_path(store, document, prior, event, sha, stamp):
+    """Lowest reachable register band through the archived photos, starting at a counted level."""
+    first = prior['event']
+    if store is None or document is None or 'level' not in prior or not 0 < event-first <= 512:
+        return None
+    try:
+        with store.connect() as db:
+            db.execute('BEGIN')
+            if db.execute('SELECT 1 FROM capture_failure_boundaries WHERE after_event_id>=? AND after_event_id<? '
+                          'UNION ALL SELECT 1 FROM consumption_segment_links WHERE first_event>? AND first_event<=? LIMIT 1',
+                          (first,event,first,event)).fetchone():
+                return None
+            camera = db.execute('SELECT camera FROM capture_events WHERE event_id=?',(event,)).fetchone()
+            if not camera:
+                return None
+            source = dict(camera=camera[0],format_id=validate(document)[1])
+            samples = phases(db,first,event,document,source,same_clock=False)
+    except (sqlite3.Error, OSError):
+        return None
+    if len(samples) != event-first+1 or first not in samples or event not in samples:
+        return None
+    previous, opening = samples[first]
+    last = samples[event][0]
+    if ((previous['source_sha256'],previous['captured_at']) != (prior['sha'],prior['at'])
+            or (last['source_sha256'],last['captured_at']) != (sha,stamp)):
+        return None
+    turn = min(Decimal(str(d['value_per_revolution'])) for d in document['dials'])
+    rate = Decimal(str(document['maximum_rate_per_second']))
+    level = Decimal(prior['level'])
+    band = step((level,level),opening,turn,0)
+    for index in range(first+1,event+1):
+        current, phase = samples[index]
+        if (band is None or current['context_id'] != previous['context_id']
+                or interval(previous,current)['state'] != 'continuous'):
+            return None
+        limit = rate * (current['monotonic_us']-previous['monotonic_us']) / 1000000
+        # A long silence can hide entire revolutions. It cannot verify a handoff.
+        if limit >= 2*turn:
+            return None
+        band = step(band,phase,turn,limit)
+        previous = current
+    return band
+
+
+def from_measurement(prior, display, now, max_age, rate, *, store=None, document=None):
     if display.get("method") != METHOD or display.get("status") != "estimated":
         return prior
     stamp = datetime.fromisoformat(display["measured_at"])
@@ -35,21 +81,30 @@ def from_measurement(prior, display, now, max_age, rate):
         rebaseline = 'relative_value' in prior or prior['identity'][:1] == ['position_repair']
         if (rebaseline and seconds==0 and prior['event']==display['event_id']
                 and prior['sha']==display['source_sha256']):
-            # This is a register correction at an exposure already counted by Energy.
-            # Start absolute tracking at that photo without losing the next delta.
+            # A crop can arrive before its saved recognition binding. Retry just the
+            # uncredited edge if the original now confirms that exact exposure.
+            opening = prior.get('uncredited_from')
+            if opening and opening['identity'] == identity:
+                band = dial_path(store,document,opening,display['event_id'],display['source_sha256'],display['measured_at'])
+                if band is not None and band[0] <= level <= band[1]:
+                    total += level - Decimal(opening['level'])
             return dict(identity=identity,at=display['measured_at'],event=display['event_id'],
-                        sha=display['source_sha256'],level=str(level),total=prior['total'],
+                        sha=display['source_sha256'],level=str(level),total=str(total),
                         status=prior['status'],since=prior['since'])
         if seconds <= 0 or display["event_id"] <= prior["event"]:
             return prior
         # Absolute motion keeps an anchor only while it can propagate every
         # intervening dial observation. A recovered register starts a new anchor.
         delta = level - Decimal(prior["level"]) if identity == prior["identity"] else None
-        if delta is not None and seconds <= max_age and 0 <= delta <= seconds*Decimal(str(rate)):
-            total += delta
-            state = "tracking"
-        else:
-            state = "new_baseline"
+        state = "new_baseline"
+        if delta is not None and 0 <= delta <= seconds*Decimal(str(rate)):
+            supported = seconds <= max_age
+            if not supported:
+                band = dial_path(store, document, prior, display['event_id'], display['source_sha256'], display['measured_at'])
+                supported = band is not None and band[0] <= level <= band[1]
+            if supported:
+                total += delta
+                state = "tracking"
     return dict(identity=identity, at=display["measured_at"], event=display["event_id"], sha=display["source_sha256"],
                 level=str(level), total=str(total), status=state,
                 since=prior["since"] if prior else display["measured_at"])
@@ -61,7 +116,7 @@ def payload(record):
                 status=record["status"], coverage="supported photo intervals only")
 
 
-def from_interval(prior, snapshot, now, max_age):
+def from_interval(prior, snapshot, now, max_age, *, store=None):
     """Count a uniquely supported relative interval while the absolute register is held."""
     obs = snapshot.get('_observed_energy_interval')
     if not prior or not obs or obs.get('method') != 'photo_relative_turn_count':
@@ -89,6 +144,7 @@ def from_interval(prior, snapshot, now, max_age):
     # new baseline at this reading, so changing sources cannot count gas twice.
     delta = Decimal(0)
     since = at
+    opening = None
     if identity == prior['identity']:
         delta = value - Decimal(prior['relative_value'])
         since = previous
@@ -99,12 +155,23 @@ def from_interval(prior, snapshot, now, max_age):
           and obs.get('anchor_source_sha256') == prior['sha']):
         delta = value
         since = start
+    elif ('level' in prior and prior['identity'][:1] != ['position_repair']
+          and obs['anchor_event_id'] < prior['event'] and start < previous):
+        band = dial_path(store, doc, prior, head, obs['source_sha256'], obs['captured_at'])
+        if band is not None:
+            delta = band[0] - Decimal(prior['level'])
+            since = previous
+        elif store is not None:
+            opening = {k: prior[k] for k in ('identity','event','level','sha','at')}
     rate = Decimal(str(doc['maximum_rate_per_second']))
     if not 0 <= delta <= Decimal(str((at-since).total_seconds())) * rate:
         return prior
-    return dict(identity=identity, at=obs['captured_at'], event=head, sha=obs['source_sha256'],
-                relative_value=str(value), total=str(Decimal(prior['total'])+delta),
-                status='tracking', since=prior['since'])
+    result = dict(identity=identity, at=obs['captured_at'], event=head, sha=obs['source_sha256'],
+                  relative_value=str(value), total=str(Decimal(prior['total'])+delta),
+                  status='tracking', since=prior['since'])
+    if opening:
+        result['uncredited_from'] = opening
+    return result
 
 
 def awaiting_accounting(snapshot, track, originals):

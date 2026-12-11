@@ -227,13 +227,15 @@ class AbsolutePublisher:
             if motion:
                 record['absolute_motion'] = motion
             prior_energy = (prior or {}).get('tracked_gas')
+            store = getattr(getattr(output, 'daily', None), 'store', None)
             energy = tracked_gas.advance(prior_energy, motion, current, now, max_age,
-                                         snapshot['format'].get('maximum_rate_per_second'))
+                                         snapshot['format'].get('maximum_rate_per_second'),
+                                         store=store, document=snapshot['format'])
             if not current:
-                energy = tracked_gas.from_interval(energy, snapshot, now, max_age)
+                energy = tracked_gas.from_interval(energy, snapshot, now, max_age, store=store)
             elif prior_energy and 'relative_value' in prior_energy and energy is not prior_energy:
                 relative = tracked_gas.from_interval(prior_energy, snapshot, now, max_age)
-                if relative['event'] == energy['event'] and relative['sha'] == energy['sha']:
+                if relative is not prior_energy and relative['event'] == energy['event'] and relative['sha'] == energy['sha']:
                     energy = dict(energy,total=relative['total'],status='tracking')
             if energy:
                 record['tracked_gas'] = energy

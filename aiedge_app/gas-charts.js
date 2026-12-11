@@ -681,7 +681,7 @@ function completedTick(stamp,zone,minutes){
 function fetchCalendar(current){
   const {end:stamp,zone,minutes}=current;
   const prepared=current===calendar&&minutes===60&&!browsing&&!current.force;
-  fetch('api/chart-hours?end='+stamp+(prepared?'&prepared=1':minutes===60?'':'&minutes='+minutes),
+  return fetch('api/chart-hours?end='+stamp+(prepared?'&prepared=1':minutes===60?'':'&minutes='+minutes),
     {cache:'no-store',signal:AbortSignal.timeout(45000)})
     .then(async r=>{
       if(!r.ok)throw Error();
@@ -690,9 +690,12 @@ function fetchCalendar(current){
         completedTick(data.end,zone,10)===completedTick(stamp,zone,10);
       if((data.end!==stamp&&!coversRequestedTick)||data.zone!==zone||data.midnight!==current.midnight||
          (data.minutes??60)!==minutes||!Array.isArray(data.hours)||!Array.isArray(data.groups))throw Error();
-      current.data=data;current.status='ready';
+      current.data=data;current.status='ready';current.savedScale=null;
       if(current===calendar&&data.registerProfile?.registerHead)cardCalendar=current;
-    }).catch(()=>{current.status='unavailable';current.retryAfter=Date.now()+15000;}).finally(()=>{
+    }).catch(()=>{
+      if(current.data){current.boundsRetryAfter=Date.now()+15000;}
+      else{current.status='unavailable';current.retryAfter=Date.now()+15000;}
+    }).finally(()=>{
       if(current===calendar&&current.status==='ready')requestDetail();
       if(current===calendar||current===detail||current===browsing?.fine||current===browsing?.hourly)showSummary(dayView);
     });
@@ -802,6 +805,20 @@ function setCalendar(zone,stamp,identity,register=null){
     calendar={end:calendarStamp,zone,midnight:localOpening(calendarStamp,zone),minutes:60,data:null,
       status:'loading',pinned:!!stamp,force:fresh,identity};
     detail=null;
+  }else if(!browsing && calendar.status==='ready' && !calendar.checkingBounds &&
+           !(calendar.boundsRetryAfter>Date.now()) && register?.status==='estimated'){
+    const profile=calendar.data?.registerProfile,head=profile?.registerHead;
+    const upper=register.upper_ft3==null?NaN:Number(register.upper_ft3);
+    const at=Date.parse(register.measured_at);
+    if(head && register.method==='photo_anchored_fine_dial' && profile.registerHeadUpper!=null && upper<profile.registerHeadUpper &&
+       Number(register.value_ft3)<=upper && at>=head[0] && at<=calendarStamp &&
+       (register.event_id>head[2] || (at===head[0] && register.source_sha256===head[3]))){
+      // Keep the current graph visible while the server checks capture continuity.
+      const current=calendar;
+      current.end=calendarStamp;
+      current.checkingBounds=true;
+      fetchCalendar(current).finally(()=>{current.checkingBounds=false;});
+    }
   }
   if(calendar.status==='loading'&&!browsing)stageWindow(calendar);
   requestDetail();
@@ -1137,7 +1154,7 @@ function registerSummary(hourly,start,end,minutes,view,rateDetail=null){
   const endEvent=end===Date.parse(calendarRegister?.measured_at)?calendarRegister.event_id:
     end===profile.registerHead?.[0]?profile.registerHead[2]:end===view?.stamp?view.event:null;
   if(endEvent&&!browsing)host.dataset.endEvent=String(endEvent);else delete host.dataset.endEvent;
-  drawDay([],start,zone,JSON.stringify(['register',data.end,start,end,minutes,data.published?'published':'verified',rateDetail?.status,hourly.tail?.proof?.bands]),null,hourly.midnight,null,ordered,
+  drawDay([],start,zone,JSON.stringify(['register',data.end,profile.registerHeadUpper,start,end,minutes,data.published?'published':'verified',rateDetail?.status,hourly.tail?.proof?.bands]),null,hourly.midnight,null,ordered,
     unknown.filter(([a,b])=>a<end&&start<b).map(([a,b])=>[Math.max(start,a),Math.min(end,b)]),
     null,null,null,{series,extent,resets,edges,profile:true});
 }
