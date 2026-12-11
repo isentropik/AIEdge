@@ -67,6 +67,23 @@ class FaceTests(unittest.TestCase):
         track = start(source,bands,Decimal(118),previous=Decimal(118),limit=Decimal(25))
         self.assertEqual(Decimal(track['display']['value_ft3']),bands[0][0])
 
+    def test_overlapping_index_needs_visible_neighboring_print_and_a_second_lower_fit(self):
+        from unittest.mock import patch
+        from photo_register import overlapping_index_fit
+        profile, ref, image, doc = dial_faces()
+        positions = [6.4,3.90,.56,2.5]
+        dials = doc['dials']
+        scales = [row['value_per_revolution'] for row in dials]
+        def read(edges, lower, inner):
+            with patch('photo_register.bracketed_tip',side_effect=[edges,lower,inner]):
+                return overlapping_index_fit(profile,image,ref-image,dials,scales,positions,[(3.87,.03),(.53,.03)])
+        good = (3.95,.13,True), (.49,.007), (.49,.12,True)
+        self.assertTrue(read(*good)['bands_ft3'])
+        self.assertIsNone(read(None,*good[1:]))
+        self.assertIsNone(read((3.5,.1,True),*good[1:]))
+        self.assertIsNone(read(good[0],None,good[2]))
+        self.assertIsNone(read(good[0],good[1],(.85,.10,True)))
+
     def test_inner_tip_pair_requires_independent_evidence_on_both_dials(self):
         from unittest.mock import patch
         profile, ref, image, doc = dial_faces()

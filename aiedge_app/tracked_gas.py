@@ -151,6 +151,57 @@ def at_relative_origin(snapshot, energy, originals):
         return False
 
 
+def holding_relative_counter(snapshot, energy, originals):
+    """Keep a measured cumulative total through an interval reset or accounting handoff."""
+    origin = snapshot.get('_observed_energy_origin')
+    pending = snapshot.get('_pending_energy_head')
+    segment = snapshot.get('_publication_segment_id')
+    document = snapshot['format']
+    fmt = validate(document)[1]
+    if (not originals or not (pending or origin) or 'relative_value' not in energy
+            or energy['identity'][:3] != ['relative',fmt,segment]):
+        return False
+    context = originals.recognition.observation_context
+    timed = snapshot.get('_timing_event_id')
+    frame = snapshot.get('latest') or {}
+    if origin:
+        if origin.get('method') != 'photo_relative_interval_origin' or origin.get('segment_id') != segment:
+            return False
+        before, source = origin['previous'], origin['source']
+        if (before['event_id'] + 1 != timed or source['event_id'] != timed
+                or before['event_id'] < energy['event']
+                or any(s['context_id'] != context or s['format_id'] != fmt for s in (before, source))
+                or (source['captured_at'],source['source_sha256']) != (frame.get('captured_at'),frame.get('sha256'))):
+            return False
+    try:
+        with originals.store.connect() as db:
+            db.execute('BEGIN')
+            head = db.execute('SELECT MAX(event_id) FROM capture_events').fetchone()[0]
+            if (head is None or not 0 < head-energy['event'] <= 64 or (pending and not energy['event'] < pending <= head)
+                    or (origin and timed > head)
+                    or originals.store.publication_blocked(head)):
+                return False
+            if db.execute('SELECT 1 FROM event_recognition_bindings WHERE event_id BETWEEN ? AND ? '
+                          'AND (context<>? OR pipeline<>?) LIMIT 1',
+                          (energy['event'],head,context,document['pipeline_id'])).fetchone():
+                return False
+            rows = db.execute('SELECT e.event_id,e.camera,k.clock_id,k.monotonic_us,f.captured_at,f.sha256 '
+                              'FROM capture_events e JOIN frames f USING(camera,frame_id) '
+                              'JOIN capture_clocks k USING(camera,frame_id) JOIN compact_exposures c '
+                              'ON c.event_id=e.event_id AND c.original_sha=f.sha256 AND c.pipeline=? '
+                              'WHERE e.event_id BETWEEN ? AND ? ORDER BY e.event_id',
+                              (document['pipeline_id'],energy['event'],head)).fetchall()
+            if len(rows) != head-energy['event']+1 or (rows[0][4],rows[0][5]) != (energy['at'],energy['sha']):
+                return False
+            fields = ('event_id','camera','clock_id','monotonic_us','captured_at','source_sha256')
+            if origin and any(tuple(s[k] for k in fields) != rows[s['event_id']-energy['event']] for s in (before,source)):
+                return False
+            checkpoint = dict(zip(fields,rows[0]),format_id=fmt)
+            return uninterrupted(db,checkpoint,head,segment)
+    except (sqlite3.Error, OSError, ValueError):
+        return False
+
+
 def uninterrupted(db, source, head, segment_id, end_source=None):
     segment = db.execute('SELECT first_event FROM consumption_active JOIN consumption_segments USING(segment_id) '
                          'WHERE segment_id=? AND format_id=?', (segment_id, source['format_id'])).fetchone()

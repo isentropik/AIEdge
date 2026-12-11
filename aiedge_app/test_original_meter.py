@@ -185,6 +185,18 @@ class OriginalMeterTests(unittest.TestCase):
         self.assertIsNone(prove(options,dict(second,source_sha256=first['source_sha256']),options[:1]))
         self.assertIsNone(prove(options,dict(second,clock_id='other'),options[:1]))
 
+    def test_subsequent_photo_cannot_reintroduce_a_ruled_out_turn(self):
+        meter = self.pub.originals
+        first, second, third = [self.samples[i][0] for i in (2,3,4)]
+        track = {'display': {'event_id':1,'value_ft3':'100','measured_at':self.samples[1][0]['captured_at']}}
+        a,b,c = [(Decimal(i),Decimal(i)+Decimal('.1')) for i in (101,106,111)]
+        rate = Decimal('.47')
+        self.assertIsNone(meter.confirm(track,first,[a,b],self.doc,rate))
+        with patch('register_replay.page',side_effect=lambda db,doc,src,band,*_: [(second,band)]):
+            self.assertIsNone(meter.confirm(track,second,[a,b,c],self.doc,rate))
+        with patch('register_replay.page',side_effect=lambda db,doc,src,band,*_: [(third,band)]):
+            self.assertEqual(meter.confirm(track,third,[b,c],self.doc,rate)['band'],list(map(str,b)))
+
     def test_held_publisher_reanchors_from_new_segment_and_retains_outage(self):
         with closing(sqlite3.connect(self.checkpoint)) as db, db:
             record = json.loads(db.execute('SELECT record FROM nominal_register').fetchone()[0])

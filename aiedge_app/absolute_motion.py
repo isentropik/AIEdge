@@ -377,7 +377,8 @@ def project(prior, record, reason, snapshot, obs, daily, now, max_age, originals
     consumption = snapshot.get('consumption') or {}
     support = consumption.get('observation_support') or {}
     waiting_for_anchor = consumption.get('reason') == 'consumption_partial_requires_full_anchor'
-    if (originals is not None and obs and isinstance(support.get('partial'), bool)
+    coarse_conflict = consumption.get('reason') == 'consumption_positions_contradict_bounds'
+    if (originals is not None and (obs or coarse_conflict) and isinstance(support.get('partial'), bool)
             and (not track or track.get('needs_confirmation') or track['source'] != src and before
                  and (waiting_for_anchor or track['source'] == before['source']))):
         track = originals.recover(track, record, legacy, snapshot, src, rate=rate)
