@@ -155,6 +155,32 @@ class EventRecognitionTests(unittest.TestCase):
         self.capture(1000000)
         with self.store.connect() as db:db.execute('UPDATE event_selection_contexts SET first_event=999')
         with self.assertRaisesRegex(ValueError,'context_saved_invalid'):EventRecognition(self.store,self.reader,DOC,CONFIG,CAPS)
+    def test_capture_can_commit_while_recognition_validates(self):
+        import sqlite3
+        from threading import Event
+        import capture_recovery
+        eid, sha = self.capture(1000000)
+        checking, resume = Event(), Event()
+        original = self.worker._request
+        def paused(db,event):
+            checking.set()
+            if not resume.wait(4):
+                raise TimeoutError('recognition blocked capture admission')
+            return original(db,event)
+        with patch.object(self.worker,'_request',paused),ThreadPoolExecutor(1) as pool:
+            task = pool.submit(self.worker.once)
+            try:
+                self.assertTrue(checking.wait(3))
+                attempt,after = capture_recovery.begin(self.store,1)
+                self.assertEqual(after,eid)
+            finally:
+                resume.set()
+            with self.assertRaises(sqlite3.OperationalError) as busy:
+                task.result(timeout=3)
+            self.assertEqual(busy.exception.sqlite_errorcode & 255,sqlite3.SQLITE_BUSY)
+        self.assertTrue(self.worker.once())
+        self.assertEqual(self.worker.event_result(eid,sha,PIPELINE)['state'],'estimated')
+        self.assertEqual(len(self.reader.calls),1)
     def test_no_genuine_durable_full_anchor_forces_full(self):
         e,s,_=self.complete(1000000);self.feedback(e,s,'estimated')
         e,s,_=self.complete(3000000);self.assertTrue(all(self.request(e)['reader_observed']));self.assertIn('first',self.request(e)['recommendation']['reasons'])
