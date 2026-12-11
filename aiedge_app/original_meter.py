@@ -194,9 +194,15 @@ class OriginalMeter:
             return track
         lo, hi = map(number,track['outer'])
         narrowed = max(lo,bound[0]), min(hi,bound[1])
-        if not narrowed[0] <= level <= narrowed[1] or narrowed == (lo,hi):
+        if not narrowed[0] <= level <= narrowed[1]:
             return track
-        result = dict(track, outer=list(map(str,narrowed)))
+        # Keep the independent lower bound in the register even after this JPEG retires.
+        minimum = max(number(track.get('verified_minimum_ft3', 0)), bound[0])
+        if narrowed == (lo,hi) and track.get('verified_minimum_ft3') == str(minimum):
+            return track
+        result = dict(track, outer=list(map(str,narrowed)), verified_minimum_ft3=str(minimum))
+        if 'verified_minimum_event' not in track or minimum > number(track['verified_minimum_ft3']):
+            result['verified_minimum_event'] = head['event_id']
         result['display'] = dict(track['display'], **measurement(result,head), bounds_photo_event_id=event)
         return result
 
@@ -267,8 +273,12 @@ class OriginalMeter:
                           - datetime.fromisoformat(display['measured_at'])).total_seconds())
         if elapsed <= 0:
             return None
+        if source['event_id'] < track.get('verified_minimum_event', 0):
+            return None
         floor = number(display['value_ft3'])
-        anchor = start(source, agreed, floor, previous=floor, limit=rate * elapsed)
+        minimum = max(agreed[0][0], number(track.get('verified_minimum_ft3', 0)))
+        anchor = start(source, agreed, floor, previous=floor, limit=rate * elapsed,
+                       verified_minimum=minimum)
         if anchor:
             anchor['confirming_predecessor'] = previous
         return anchor
@@ -301,6 +311,8 @@ class OriginalMeter:
         held = bool(track and track.get('needs_confirmation'))
         checkpoint = track['display' if held else 'source']['event_id'] if track else 0
         after = max(state.get('event_id', 0), legacy.get('event_id', 0), checkpoint)
+        if track:
+            after = max(after,track.get('verified_minimum_event',0))
         for source, phase in self.candidates(doc, head, segment, after):
             options, center = self.read_measurement(doc, source, phase)
             if not options:

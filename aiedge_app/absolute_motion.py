@@ -43,8 +43,11 @@ def measurement(track, source):
     }
 
 
-def start(source, options, floor, *, previous=None, limit=None, photo_center=None):
+def start(source, options, floor, *, previous=None, limit=None, photo_center=None, verified_minimum=None):
     # Select an actual feasible band. The midpoint of the entire envelope can be between turns.
+    if verified_minimum is not None:
+        minimum = number(verified_minimum)
+        options = [(max(lo, minimum), hi) for lo, hi in (options or []) if hi >= minimum]
     if not options:
         return None
     if photo_center is None:
@@ -68,6 +71,9 @@ def start(source, options, floor, *, previous=None, limit=None, photo_center=Non
             "level": str(level),
             "outer": [str(options[0][0]), str(options[-1][1])],
         }
+        if verified_minimum is not None:
+            track["verified_minimum_ft3"] = track["outer"][0]
+            track["verified_minimum_event"] = source["event_id"]
         track["display"] = measurement(track, source)
         return track
 
@@ -90,6 +96,15 @@ def advance(track, source, phase, turn, limit, options):
     result = dict(
         track, source=source, outer=list(map(str, outer)), band=list(map(str, chosen))
     )
+    if "verified_minimum_ft3" in track:
+        minimum = number(track["verified_minimum_ft3"])
+        # Lift the new observed phase to its lowest turn compatible with the
+        # independent minimum. The selected nominal turn never sets this floor.
+        turns = ((minimum - phase[1]) / turn).to_integral_value(rounding=ROUND_CEILING)
+        next_minimum = phase[0] + turns * turn
+        if next_minimum > minimum:
+            result["verified_minimum_ft3"] = str(next_minimum)
+            result["verified_minimum_event"] = source["event_id"]
     if choices:
         lo, hi = choices[0]
         result.update(level=str(lo), band=[str(lo), str(hi)], needs_confirmation=False)
@@ -289,6 +304,7 @@ def update(track, store, snapshot, source, options, floor, photo_center=None, *,
                 previous=previous,
                 limit=rate * number(elapsed),
                 photo_center=photo_center,
+                verified_minimum=track.get("verified_minimum_ft3"),
             )
             if anchor:
                 return anchor
@@ -395,4 +411,13 @@ def project(prior, record, reason, snapshot, obs, daily, now, max_age, originals
     )
     if current and originals is not None:
         track = originals.constrain_display(doc, track, rate)
+    # A new segment can separate consumption records on the same physical meter.
+    # A later absolute observation may widen its range, but cannot undo a proven minimum.
+    if current and "verified_minimum_ft3" in track:
+        lower = number(track["verified_minimum_ft3"])
+        if number(track["level"]) < lower or number(track["outer"][1]) < lower:
+            return before, False
+        if number(track["outer"][0]) < lower:
+            track = dict(track, outer=[str(lower), track["outer"][1]])
+            track["display"] = dict(track["display"], **measurement(track, src))
     return track, current

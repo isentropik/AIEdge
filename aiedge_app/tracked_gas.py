@@ -32,9 +32,10 @@ def from_measurement(prior, display, now, max_age, rate):
     if prior:
         previous_at = datetime.fromisoformat(prior["at"])
         seconds = Decimal(str((stamp-previous_at).total_seconds()))
-        if ('relative_value' in prior and seconds==0 and prior['event']==display['event_id']
+        rebaseline = 'relative_value' in prior or prior['identity'][:1] == ['position_repair']
+        if (rebaseline and seconds==0 and prior['event']==display['event_id']
                 and prior['sha']==display['source_sha256']):
-            # The original refined the very crop already counted by Energy.
+            # This is a register correction at an exposure already counted by Energy.
             # Start absolute tracking at that photo without losing the next delta.
             return dict(identity=identity,at=display['measured_at'],event=display['event_id'],
                         sha=display['source_sha256'],level=str(level),total=prior['total'],
