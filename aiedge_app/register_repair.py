@@ -10,7 +10,7 @@ from reconcile import EvidenceStore, rebuild
 REQUEST_DIGEST = '255052e45604ad51a547e662af18b4510c201e5b57618f18827cb63bdf35f55b'
 REQUEST_FILE = Path('/media/aiedge-register-repair/request.json')
 POSITION_FILE = REQUEST_FILE.with_name('verified-position.json')
-POSITION_DIGEST = 'f07f19cfcedb5df6eb562eee3f77233a88f92146d41ab4aede7e9032c42a0e47'
+POSITION_DIGEST = 'd0f8b9b1889d5988df73d6648ad51f37ee18408a157275042e41ee9d640e5328'
 
 
 def apply_verified_position(register_path, identity, document, request_path=None):
