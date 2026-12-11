@@ -99,7 +99,7 @@ def measured_change_bounds(points, openings, legs, conflicts=()):
     return out
 
 
-def reconcile(points, legs, bands_at, gaps, near_register, ceiling, tracked_changes):
+def reconcile(points, legs, bands_at, gaps, near_register, ceiling, tracked_changes, *, crosses=None):
     """Find a forward path satisfying the optical changes and register envelopes.
 
     Work in millionths of a cubic foot so overlapping clock intervals cannot
@@ -148,7 +148,7 @@ def reconcile(points, legs, bands_at, gaps, near_register, ceiling, tracked_chan
 
     for i in range(1,len(points)):
         a,b=points[i-1:i+1]
-        if a[4]!=b[4]:
+        if a[4]!=b[4] or crosses and crosses(a[0],b[0]):
             continue
         limit=math.ceil(ceiling*(b[0]-a[0])*scale/1000) if ceiling else max(0,domains[i][-1][1]-domains[i-1][0][0])
         if not add(i-1,i,0,limit):
@@ -279,6 +279,41 @@ def sample(times, levels, t):
     return (a[0] + fraction*(b[0]-a[0]), a[1], b[2], a[3])
 
 
+def register_bound_barrier(rows, cuts, gaps):
+    """A later ceiling applies only on the same uninterrupted register history."""
+    from itertools import accumulate
+    breaks = sorted(set(cuts).union(r[0] for r in rows if r[4]))
+    spans = sorted((l,r) for l,r in gaps if l < r)
+    starts = [l for l,r in spans]
+    ends = list(accumulate((r for l,r in spans), max))
+    def crosses(left, right):
+        i = bisect_left(starts,right)-1
+        return (i >= 0 and left < ends[i] or
+                bisect_left(breaks,left+1) != bisect_left(breaks,right+1))
+    return crosses
+
+
+def historical_register_bounds(rows, cuts, gaps):
+    """Cap a published upper bound without manufacturing a bound or a sample."""
+    crosses = register_bound_barrier(rows,cuts,gaps)
+    result = list(rows)
+    ceiling = None
+    later = None
+    for i in reversed(range(len(result))):
+        row = result[i]
+        t, value, bounds = row[:3]
+        if later and (later[5] != row[5] or later[1] < value or crosses(t,later[0])):
+            ceiling = None
+        if row[5][1] == 'photo_anchored_fine_dial' and bounds is not None:
+            lo,hi = bounds
+            if ceiling is not None and value <= ceiling < hi:
+                hi = ceiling
+                result[i] = (*row[:2],(lo,hi),*row[3:])
+            ceiling = hi
+        later = row
+    return result
+
+
 def register_profile(stamp, zone, registers, daily, hours, gaps, cuts, photos, ceiling, fine_legs=(), dial=None, gap_flow=(), rate_intervals=(), recovery_bands=None):
     """Use absolute anchors and independently measured travel. Never edit an observation."""
     raw = [p for p in registers if p[5][1] == 'photo_anchored_fine_dial']
@@ -369,13 +404,14 @@ def register_profile(stamp, zone, registers, daily, hours, gaps, cuts, photos, c
     # Forward and backward passes tighten only constraints that can coexist
     # with the nominal path. Unknown absolute bounds stay unknown until a
     # neighboring observation constrains them.
+    crosses = register_bound_barrier(raw,cuts,gaps)
     for i in range(1, len(levels)):
         a, b = levels[i-1:i+1]
-        if a[3] == b[3] and a[1] is not None and a[1] <= b[0]:
+        if a[3] == b[3] and a[1] is not None and a[1] <= b[0] and not crosses(times[i-1],times[i]):
             b[1] = max(a[1], b[1]) if b[1] is not None else a[1]
     for i in reversed(range(1, len(levels))):
         a, b = levels[i-1:i+1]
-        if a[3] == b[3] and b[2] is not None and a[0] <= b[2]:
+        if a[3] == b[3] and b[2] is not None and a[0] <= b[2] and not crosses(times[i-1],times[i]):
             a[2] = min(a[2], b[2]) if a[2] is not None else b[2]
 
     movement = [(p[0], (float(p[1]), None, None, p[5])) for p in daily
@@ -561,7 +597,7 @@ def register_profile(stamp, zone, registers, daily, hours, gaps, cuts, photos, c
             continue
         optical.append(dict(start=a,end=b,bounds=[lo,hi],basis='optical',nominal_basis=proof.get('basis'),use=use))
     try:
-        conflicts=reconcile(points,[*optical,*hours,*fine_legs,*estimates],bands_at,out['gaps'],near,ceiling,tracked_changes)
+        conflicts=reconcile(points,[*optical,*hours,*fine_legs,*estimates],bands_at,out['gaps'],near,ceiling,tracked_changes,crosses=crosses)
     except InconsistentConstraints as exc:
         conflicts=None
         out['reconciliationIssue']=str(exc) or 'work limit'

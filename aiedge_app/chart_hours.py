@@ -16,6 +16,7 @@ from zoneinfo import ZoneInfo
 
 from gas_trend import recorder
 from meter_history import millis
+from register_chart import historical_register_bounds
 
 HOUR = 3600000
 # The packaged manifest contains the add-on version. The page uses the same
@@ -42,6 +43,25 @@ def chart_head(usage):
     except (KeyError, ValueError, TypeError, OverflowError):
         pass
     return daily
+
+
+def tighter_register_upper(data, absolute):
+    """Revisit a cached interval when a new photo actually lowers its ceiling."""
+    profile = data.get('registerProfile') or {}
+    head = profile.get('registerHead')
+    old = profile.get('registerHeadUpper')
+    if not head or old is None or not absolute or absolute.get('status')!='estimated':
+        return False
+    if absolute.get('method')!='photo_anchored_fine_dial':
+        return False
+    row = dict(entity_id='register',state=absolute.get('value_ft3'),attributes=absolute)
+    parsed_head = parsed([row],'register',None,False)
+    if not parsed_head:
+        return False
+    at,_,bounds,event,_,_,digest = parsed_head[0]
+    same = (at,event,digest)==(head[0],head[2],head[3])
+    newer = at>head[0] and event>head[2]
+    return bool(bounds and (newer or same) and at<=data['end']+12*60000 and float(bounds[1])<old)
 
 
 def tracked_hour(start,end,detail):
@@ -164,6 +184,11 @@ def parsed(rows, entity, zone, daily, photo_levels=None, sources=None):
                     coverage=None
                 basis+=(coverage,)
             if last and (stamp,event,digest,value,basis) == last:
+                if not daily and method=='photo_anchored_fine_dial' and bounds:
+                    point = result[-1]
+                    result[-1] = (*point[:2],bounds,*point[3:])
+                    if sources is not None:
+                        sources[event,digest]=a
                 continue
             if last and (stamp <= last[0] or event <= last[1]):
                 interrupted = True
@@ -326,12 +351,22 @@ class ChartHours:
             cur = stop
         return rows
 
-    def readings(self, entity, start, end, zone, daily, missing, photo_levels=None, sources=None):
+    def readings(self, entity, start, end, zone, daily, missing, photo_levels=None, sources=None, live=None):
         try:
-            return parsed(self.rows(entity,start,end),entity,zone,daily,photo_levels,sources)
+            rows = self.rows(entity,start,end)
         except (OSError, HTTPException, ValueError, KeyError):
             missing.append('daily' if daily else 'register')
-            return []
+            rows = []
+        # Recorder can lag the publication. Parse both together so a live
+        # re-anchor or an interruption has exactly the same effect as in history.
+        if live and live.get('status') not in ('held_at_last_reading','stale'):
+            try:
+                at = datetime.fromisoformat(live['measured_at'])
+                if start <= at <= end:
+                    rows.append(dict(entity_id=entity,state=live.get('value_ft3'),attributes=live))
+            except (TypeError,ValueError,KeyError):
+                pass
+        return parsed(rows,entity,zone,daily,photo_levels,sources)
 
     def published_window(self, stamp, zone_name, window, usage, document, policy):
         """First paint from published meter observations. Optical reconciliation follows separately."""
@@ -347,7 +382,8 @@ class ChartHours:
         key = self.profile_key(zone_name,usage,document,policy)
         with self.profile_lock:
             cached = self.last_profile
-        if cached and key and key == cached[0] and end-step <= cached[1]['end'] <= stamp:
+        if (cached and key and key == cached[0] and end-step <= cached[1]['end'] <= stamp
+                and not tighter_register_upper(cached[1],usage.get('absolute_nominal'))):
             data = cached[1]
             p = data['registerProfile']
             close = end if data['end']>=end else end-step
@@ -374,12 +410,12 @@ class ChartHours:
         since = datetime.fromtimestamp((first-11*minute)/1000,timezone.utc)
         until = datetime.fromtimestamp(stamp/1000,timezone.utc)+timedelta(minutes=12)
         missing = []
-        rows = [r for r in self.readings(self.meter,since,until,zone,False,missing)
-                if r[0] <= stamp]
+        available = self.readings(self.meter,since,until,zone,False,missing,live=usage.get('absolute_nominal'))
+        cuts = sorted(self.breaks(since,until))
+        gaps = register_gaps(usage.get('movement_history') or {}, available, [r[0] for r in available], cuts)
+        rows = [r for r in historical_register_bounds(available,cuts,gaps) if r[0]<=stamp]
         times = [r[0] for r in rows]
         epochs = {identity:i for i,identity in enumerate(dict.fromkeys(r[5] for r in rows))}
-        cuts = sorted(self.breaks(since,until))
-        gaps = register_gaps(usage.get('movement_history') or {}, rows, times, cuts)
         def interrupted(a,b):
             return bisect_left(cuts,b+1)!=bisect_left(cuts,a+1) or any(l<b and a<r for l,r in gaps)
         def observed(t):
@@ -449,7 +485,7 @@ class ChartHours:
             # Reconcile later-arriving evidence in the background of first
             # paint even if HA keeps publishing the very same held reading.
             fresh=key and (key[0]!='held_register' or checked is not None and clock.monotonic()-checked<600)
-            if fresh and cached and cached[0] == key:
+            if fresh and cached and cached[0] == key and not tighter_register_upper(cached[1],usage.get('absolute_nominal')):
                 data = cached[1]
                 local = datetime.fromtimestamp(stamp/1000, ZoneInfo(zone))
                 tick = millis(local.replace(minute=local.minute//10*10, second=0, microsecond=0))
@@ -484,31 +520,15 @@ class ChartHours:
         except (ValueError,TypeError):
             historical=False
         sources = {} if replay or historical else None
-        window_readings=self.readings(self.meter,start,fetch_end,zone,False,missing,photo_levels,sources)
+        window_readings=self.readings(self.meter,start,fetch_end,zone,False,missing,photo_levels,sources,
+                                      live=(usage or {}).get('absolute_nominal'))
         registers = [p for p in window_readings if p[0]<=stamp]
         archive=(usage or {}).get('movement_history') or {}
         tracked=(usage or {}).get('daily_nominal') or {}
         uses_archive=(tracked.get('method')=='nominal_meter_movement_v1' and archive.get('points')
                       and archive.get('midnight')==millis(midnight) and tracked.get('day')==today.isoformat())
-        daily = [p for p in self.readings(self.daily,start,fetch_end,zone,True,missing) if p[0]<=stamp]
-        # Recorder can lag the Overview by one publication. Accept that
-        # event at its own timestamp through the same validation as history.
-        if profile:
-            for rows,head,entity,is_daily in ((registers,(usage or {}).get('absolute_nominal'),self.meter,False),
-                                              (daily,tracked,self.daily,True)):
-                if head and head.get('status') not in ('held_at_last_reading','stale'):
-                    tail=parsed([dict(entity_id=entity,state=head.get('value_ft3'),attributes=head)],entity,zone,is_daily)
-                    if tail and (not rows or rows[-1][0]<tail[0][0]<=stamp and rows[-1][3]<tail[0][3]) and tail[0][0]<=stamp:
-                        p=list(tail[0])
-                        if rows:
-                            prior=rows[-1]
-                            epoch=prior[5][1] if is_daily else prior[5][0]
-                            if is_daily:
-                                p[5]=(p[5][0],epoch+int(p[5][0]!=prior[5][0] or p[1]<prior[1]))
-                            else:
-                                p[5]=(epoch+int(p[1]<prior[1]),*p[5][1:])
-                            p[4]=p[5]!=prior[5] or p[0]-prior[0]>=660000
-                        rows.append(tuple(p))
+        daily = [p for p in self.readings(self.daily,start,fetch_end,zone,True,missing,
+                                          live=tracked if profile else None) if p[0]<=stamp]
         if self.stopping.is_set():
             raise InterruptedError('chart_shutdown')
         if replay and registers:
@@ -522,13 +542,28 @@ class ChartHours:
                     # Browsing an older anchor must not discard ongoing work on the live chart.
                     replay = self.ledger.historical_register_replay
                 head = recorded
-            registers = replay.readings(registers, head, document, policy, self.stopping)
+            rebuilt = replay.readings(registers, head, document, policy, self.stopping)
+            # A replay can legitimately widen a legacy meter-limit estimate.
+            # Keep a tighter published ceiling when it already used this meter
+            # limit and the independent slower dial on the very same exposure.
+            rate = (document or {}).get('maximum_rate_per_second')
+            for i,(old,new) in enumerate(zip(registers,rebuilt)):
+                if old[2] and new[2] and old[2][1] < new[2][1] and old[1] >= new[2][0]:
+                    attrs = sources.get((old[3],old[6]),{})
+                    if (rate and attrs.get('bounds_basis')=='full_register_and_slower_dial'
+                            and attrs.get('bounds_flow_limit_cfh')==round(float(rate)*3600,6)):
+                        rebuilt[i] = (*new[:2],(new[2][0],old[2][1]),*new[3:])
+            registers = rebuilt
         cuts = sorted(self.breaks(start,fetch_end))
         times = [p[0] for p in registers]
         splits = [p[0] for p in registers if p[4]]
         register_changes = [b[0] for a,b in zip(registers,registers[1:])
                             if a[5][0]!=b[5][0] or a[5][2:]!=b[5][2:]]
         outages = register_gaps(archive, registers, times, cuts)
+        # A later observation in the existing Recorder fetch can constrain a
+        # historical window. Only return samples inside the requested window.
+        count = len(registers)
+        registers = historical_register_bounds(registers+window_readings[count:],cuts,outages)[:count]
 
         def boundary(t):
             i = bisect_left(times,t)
@@ -751,6 +786,10 @@ class ChartHours:
                         chart=recovered
                         chart['disputedAnchors']=records
             result['registerProfile']=chart
+            if chart.get('registerHead') and count:
+                last = window_readings[count-1]
+                if last[2] and last[3]==chart['registerHead'][2]:
+                    chart['registerHeadUpper']=float(last[2][1])
             if flow and getattr(self.ledger,'store',None):
                 from chart_gap_rates import estimated_rates
                 from chart_rate_photos import comparison_allowance
@@ -833,7 +872,11 @@ class BackgroundCharts:
         local = source.astimezone(ZoneInfo(zone))
         tick = millis(local.replace(minute=local.minute//10*10, second=0, microsecond=0))
         slot = key, tick
-        if self.completed == slot or self.attempted == slot and clock.monotonic() < self.retry_after:
+        with self.hours.profile_lock:
+            cached = self.hours.last_profile
+        needs_bounds = cached and tighter_register_upper(cached[1],usage.get('absolute_nominal'))
+        if (self.completed == slot and not needs_bounds or
+                self.attempted == slot and clock.monotonic() < self.retry_after):
             return
         self.attempted = slot
         self.retry_after = clock.monotonic() + 60
