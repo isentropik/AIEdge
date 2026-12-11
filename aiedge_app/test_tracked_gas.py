@@ -216,3 +216,46 @@ class TrackedGasTests(unittest.TestCase):
             publish(restarted,self.measurement(3,20,260102,anchor=3))
             publish(restarted,self.measurement(4,30,260103,anchor=3))
             self.assertEqual([p["value_ft3"] for p in messages],["0","2",None,"3"])
+
+    def test_relative_hold_checks_every_committed_photo_and_original_checkpoint(self):
+        from tracked_gas import holding_relative_counter
+        doc=dict(version=1,pipeline_id='a'*64,unit='ft3',maximum_rate_per_second=.47,
+                 dials=[dict(index=0,value_per_revolution=5,position_error=.1)])
+        photos=[dict(event_id=i,frame_id=str(i),captured_at=(self.start+timedelta(seconds=i*10)).isoformat(),
+                     received_at=self.start.isoformat(),sha256=str(i).zfill(64)) for i in (1,2,3)]
+        with TemporaryDirectory() as directory:
+            sources, originals=pending_fixture(directory,doc,photos)
+            with originals.store.connect() as db:
+                db.execute('CREATE TABLE IF NOT EXISTS event_recognition_bindings(event_id,pipeline,context)')
+                db.execute('CREATE TABLE IF NOT EXISTS compact_exposures(event_id PRIMARY KEY,original_sha,pipeline)')
+                db.executemany('INSERT INTO compact_exposures(event_id,original_sha,pipeline) VALUES(?,?,?)',
+                               [(i,s['source_sha256'],doc['pipeline_id']) for i,s in sources.items()])
+            source=sources[1]
+            energy=dict(event=1,at=source['captured_at'],sha=source['source_sha256'],relative_value='0',
+                        identity=['relative',source['format_id'],'segment'])
+            def origin(n):
+                return dict(format=doc,latest=photos[n-1],_timing_event_id=n,_publication_segment_id='segment',
+                            _observed_energy_origin=dict(method='photo_relative_interval_origin',segment_id='segment',
+                                                         previous=sources[n-1],source=sources[n]))
+            self.assertTrue(holding_relative_counter(origin(2),energy,originals))
+            self.assertTrue(holding_relative_counter(origin(3),energy,originals))
+            pending=dict(format=doc,_publication_segment_id='segment',_pending_energy_head=3)
+            self.assertTrue(holding_relative_counter(pending,energy,originals))
+            self.assertFalse(holding_relative_counter(dict(pending,_pending_energy_head=None),energy,originals))
+            self.assertFalse(holding_relative_counter(pending,dict(energy,sha='wrong'),originals))
+            self.assertFalse(holding_relative_counter(dict(pending,_publication_segment_id='other'),energy,originals))
+            changes = [
+                ("UPDATE capture_clocks SET clock_id='different' WHERE frame_id='2'", "UPDATE capture_clocks SET clock_id='clock'"),
+                ("UPDATE compact_exposures SET pipeline='different' WHERE event_id=2", "UPDATE compact_exposures SET pipeline=?"),
+                ("INSERT INTO event_recognition_bindings(event_id,context,pipeline) VALUES(2,'different','different')",
+                 "DELETE FROM event_recognition_bindings"),
+                ("INSERT INTO consumption_segment_links VALUES(2)", "DELETE FROM consumption_segment_links"),
+                ("INSERT INTO capture_failure_boundaries VALUES(1,1,'timeout','unknown')", "DELETE FROM capture_failure_boundaries"),
+            ]
+            for change, undo in changes:
+                with self.subTest(change=change):
+                    with originals.store.connect() as db:
+                        db.execute(change)
+                    self.assertFalse(holding_relative_counter(pending,energy,originals))
+                    with originals.store.connect() as db:
+                        db.execute(undo,(doc['pipeline_id'],) if '?' in undo else ())

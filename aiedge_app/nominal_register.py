@@ -237,7 +237,8 @@ class AbsolutePublisher:
             measured = (energy['event'] == snapshot.get('_timing_event_id') == observed.get('event_id')
                         and energy['sha'] == observed.get('source_sha256') and energy['at'] == observed.get('captured_at'))
             if measured or (self.displayed and self.displayed[0] == key and self.displayed[1].get('tracked_gas') == counter
-                            and tracked_gas.at_relative_origin(snapshot, energy, self.originals)):
+                            and (tracked_gas.at_relative_origin(snapshot, energy, self.originals)
+                                 or tracked_gas.holding_relative_counter(snapshot, energy, self.originals))):
                 display = dict(display, tracked_gas=counter)
         elif (energy and 'level' in energy and motion and energy['event'] == display['event_id']
                 and energy['at'] == display['measured_at'] and energy['sha'] == display['source_sha256']

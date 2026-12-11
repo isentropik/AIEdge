@@ -35,7 +35,13 @@ class OriginalMeter:
         latest = snapshot.get('_timing_event_id')
         waiting = snapshot.get('_daily_publication_pending') or snapshot.get('_absolute_anchor_pending')
         missing_anchor = 'consumption_partial_requires_full_anchor'
-        if not latest or not (waiting or (snapshot.get('consumption') or {}).get('reason') == missing_anchor):
+        conflict = 'consumption_positions_contradict_bounds'
+        current = snapshot.get('consumption') or {}
+        # The consumption ledger can retain a coarse-register disagreement on a later
+        # fine-only frame. Verify that frame independently for the absolute tracker.
+        inherited = (current.get('reason') == conflict and snapshot.get('_energy_crop_head') == latest
+                     and (current.get('observation_support') or {}).get('partial') is True)
+        if not latest or not (waiting or inherited or current.get('reason') == missing_anchor):
             return None
         with self.store.connect() as db:
             if not db.execute("SELECT 1 FROM sqlite_master WHERE name='compact_exposures'").fetchone():
@@ -48,7 +54,12 @@ class OriginalMeter:
                 JOIN frames f USING(camera,frame_id) JOIN capture_clocks k USING(camera,frame_id)
                 WHERE r.segment_id=(SELECT segment_id FROM consumption_active WHERE singleton=1)
                 ORDER BY r.event_id DESC LIMIT 1''').fetchone()
-            if not row or row[1] > latest or publication_blocked(db,latest,getattr(self.store,'active_capture_attempt',None)):
+            if not row or row[1] > latest:
+                return None
+            if inherited:
+                if row[1] != latest or self.store.publication_blocked(latest):
+                    return None
+            elif publication_blocked(db,latest,getattr(self.store,'active_capture_attempt',None)):
                 return None
             raw, event, stamp, sha, camera, clock, segment = row
             if snapshot.get('_publication_segment_id') not in (None,segment):
@@ -65,7 +76,8 @@ class OriginalMeter:
                 record = json.loads(raw)
             except (ValueError, TypeError):
                 return None
-            if not isinstance(record, dict) or (event == latest and record.get('reason') != missing_anchor):
+            required_reason = conflict if inherited else missing_anchor
+            if not isinstance(record, dict) or (event == latest and record.get('reason') != required_reason):
                 return None
             src = record.get('event_observation') or {}
             ctx = self.recognition.observation_context
@@ -86,8 +98,9 @@ class OriginalMeter:
                 # in the ledger. Only the absolute meter may use this fine
                 # observation with an independently verified register position.
                 support = record.get('observation_support') or {}
-                if (record.get('state') != 'unavailable' or record.get('reason') != missing_anchor
+                if (record.get('state') != 'unavailable' or record.get('reason') != required_reason
                         or record.get('observation_accepted') is not False or support.get('partial') is not True
+                        or inherited and record.get('observation_inference_sha256') not in (None, digest(inf))
                         or support.get('source_sha256') != sha or support.get('pipeline_id') != doc['pipeline_id']
                         or endpoint(hist,src,True,now,max_age) != src):
                     return None
@@ -222,7 +235,7 @@ class OriginalMeter:
             return [], None
 
     def confirm(self, track, source, options, doc, rate):
-        """Recover a held nominal only when two full exposures select one turn."""
+        """Carry corroborated alternatives forward until the originals select one turn."""
         from register_replay import PAGE, page
         old = self.confirmation_photo
         self.confirmation_photo = (source, options)
@@ -245,6 +258,8 @@ class OriginalMeter:
                 if len(path) == distance and path[-1][0] == source:
                     reached.append(path[-1][1])
         agreed = supported(options, merge(reached), 0, 0)
+        if agreed:
+            self.confirmation_photo = (source, agreed)
         if len(agreed) != 1:
             return None
         display = track['display']

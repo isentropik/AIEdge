@@ -313,7 +313,55 @@ def hundreds(profile, ref, img, doc, positions, indices):
     original = center_fit(profile, aligned, diff, dials, scales, positions, fine_in_conflict, shafts)
     if original is not None:
         return original
-    return footprint_fit(profile, aligned, diff, dials, scales, positions, shafts)
+    footprint = footprint_fit(profile, aligned, diff, dials, scales, positions, shafts)
+    if footprint is not None:
+        return footprint
+    return overlapping_index_fit(profile, aligned, diff, dials, scales, positions, shafts)
+
+
+def overlapping_index_fit(profile, image, diff, dials, scales, positions, shafts):
+    """Read a broad upper pointer over a division and the lower pointer against exposed print."""
+    upper, lower = (profile["dials"][dial["index"]] for dial in dials[-3:-1])
+    errors = [dial["position_error"] for dial in dials]
+    upper_error, lower_error = errors[-3:-1]
+    tick = round(positions[-3])
+    edges = bracketed_tip(image, diff, upper, tick, upper_error, covered_division=True,
+                          outer_tip=True, footprint=True)
+    if edges is None or shafts[0] is None:
+        return None
+    upper_pos, width = edges[:2]
+    if (abs(displacement(tick, upper_pos)) > width
+            or abs(displacement(positions[-3], upper_pos)) > width + upper_error
+            or abs(displacement(shafts[0][0], upper_pos)) > width + shafts[0][1]):
+        return None
+
+    # The fast pointer is read at two depths and against stationary print. Preserve
+    # the configured position error on every independent constraint.
+    center = bracketed_tip(image, diff, lower, positions[-2], lower_error, outer_tip=True, fixed_print=True)
+    inner = bracketed_tip(image, diff, lower, positions[-2], lower_error, footprint=True)
+    if center is None or inner is None:
+        return None
+    angle, spread = center
+    if abs(displacement(inner[0], angle)) + spread > inner[1]:
+        return None
+    limits = [(angle - lower_error - spread, angle + lower_error + spread)]
+    for estimate, error in [(positions[-2], lower_error)] + (
+            [(shafts[1][0], lower_error + shafts[1][1])] if shafts[1] is not None else []):
+        local = angle + displacement(estimate, angle)
+        limits.append((local-error, local+error))
+    lo = max(pair[0] for pair in limits)
+    hi = min(pair[1] for pair in limits)
+    if lo >= hi:
+        return None
+    fitted = list(positions)
+    fitted[-3:-1] = [upper_pos, ((lo + hi)/2) % 10]
+    errors[-3:-1] = [upper_error + width, (hi-lo)/2]
+    details = [dict(index=dials[-3]["index"], model=positions[-3], photo=upper_pos,
+                    half_spread=width, method="pointer_over_fixed_division"),
+               dict(index=dials[-2]["index"], model=positions[-2], photo=angle,
+                    half_spread=spread, method="pointer_between_fixed_divisions")]
+    return register_proof(feasible_ranges(scales, fitted, errors), details, scales, fitted,
+                          indexed=True, prefer_center=False)
 
 
 def footprint_fit(profile, aligned, diff, dials, scales, positions, shafts):
