@@ -168,7 +168,7 @@ def read_face(diff, item, error):
 
 
 def bracketed_tip(image, diff, item, guess, error, *, covered_division=False, outer_tip=False,
-                  footprint=False, fixed_print=False):
+                  footprint=False, fixed_print=False, through_rim=False):
     """Read the moving tip against the two printed divisions on either side."""
     mark = item["landmarks"]
     rim = np.asarray(mark["rim_points"], dtype=float)
@@ -206,6 +206,10 @@ def bracketed_tip(image, diff, item, guess, error, *, covered_division=False, ou
     # The digits can overlap the inner shaft. Independently measure the outer
     # tip and the exposed print beyond the rim when the inner scan is unusable.
     tip_radii = (.90, .915, .93, .945, .96) if outer_tip else (.84, .86, .88, .90, .92)
+    if through_rim:
+        # Sample the visible end of the pointer. The independent graduation scan
+        # starts at 1.04 radii, beyond even the outermost moving-ink sample.
+        tip_radii += (.975, .99, 1.005, 1.02)
     mark_radii = (1.04, 1.06, 1.08, 1.10, 1.12) if outer_tip else (1.02, 1.04, 1.06, 1.08)
     values = []
     edges = []
@@ -316,7 +320,36 @@ def hundreds(profile, ref, img, doc, positions, indices):
     footprint = footprint_fit(profile, aligned, diff, dials, scales, positions, shafts)
     if footprint is not None:
         return footprint
-    return overlapping_index_fit(profile, aligned, diff, dials, scales, positions, shafts)
+    overlap = overlapping_index_fit(profile, aligned, diff, dials, scales, positions, shafts)
+    if overlap is not None:
+        return overlap
+    return rim_tip_fit(profile, aligned, diff, dials, scales, positions, shafts)
+
+
+def rim_tip_fit(profile, image, diff, dials, scales, positions, shafts):
+    """Use the lower pointer up to the rim when its inner ink is obscured."""
+    upper = shafts[0]
+    if upper is None:
+        return None
+    lower_dial = dials[-2]
+    lower = bracketed_tip(image, diff, profile["dials"][lower_dial["index"]], positions[-2],
+                          lower_dial["position_error"], outer_tip=True, through_rim=True)
+    if lower is None:
+        return None
+    fitted = list(positions)
+    errors = [d["position_error"] for d in dials]
+    details = []
+    for j, (angle, spread), method in ((-3, upper, "shaft"), (-2, lower, "tip_at_rim_between_indices")):
+        if abs(displacement(angle, positions[j])) > errors[j] + spread:
+            return None
+        fitted[j] = angle
+        errors[j] += spread
+        details.append(dict(index=dials[j]["index"], model=positions[j], photo=angle,
+                            half_spread=spread, method=method))
+    # A corroborated register range may contain multiple fine-dial turns.
+    # Keep the reachable alternatives, without selecting a turn by proximity to their center.
+    return register_proof(feasible_ranges(scales, fitted, errors), details, scales, fitted,
+                          indexed=True, prefer_center=False)
 
 
 def overlapping_index_fit(profile, image, diff, dials, scales, positions, shafts):
