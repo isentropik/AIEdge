@@ -39,6 +39,10 @@ EMPTY_QUEUE_RECHECK_SECONDS = 60
 # Both the idle and light-settling workers can offer this within their existing limits.
 ACK_MIN_SECONDS = 1.25
 ORIGINAL_GET_MIN_SECONDS = 1.9
+# A continued JPEG needs connection, headers and a full body. Do not spend the
+# tail of a slot on it unless the queue would otherwise stop making progress.
+JPEG_WINDOW_SECONDS = 2.5
+JPEG_STARVATION_SECONDS = 20
 
 
 def digest(data):
@@ -459,6 +463,9 @@ class CompactCapture:
         self.backup_activity = None
         self.force_anchor=True
         self.download_issue=None
+        self.short_jpeg_since=None
+        self.retained_frames=deque(maxlen=2)
+        self.draining_backlog=False
         self.confirmed_ack_head=None
         self.nominal_slot=None
         self.timing=None
@@ -631,6 +638,8 @@ class CompactCapture:
                      'compact_replay_available': replay_available}
         if resumed_bytes:
             self.timing['compact_bytes_recovered'] = resumed_bytes
+        if anchor=='1':
+            self.retained_frames.append(m['frame_id'])
         self.anchor_deferred=anchor=='deferred'
         self.original_pending=self.original_pending or anchor!='0'
         self.force_anchor=anchor=='deferred' or result['state']!='estimated'
@@ -645,6 +654,24 @@ class CompactCapture:
         path='/api/v1/original/ack' if operation=='ack' else '/api/v1/original'
         timing={}
         start=time.monotonic()
+        if operation=='jpeg':
+            # Two newer retained frames behind this one indicate real backlog.
+            # Allow the old short windows until a GET confirms an empty queue.
+            if len(self.retained_frames)==2 and row[4] not in self.retained_frames:
+                self.draining_backlog=True
+            # Check at dispatch, after lock acquisition and the SQLite read.
+            # A yield preserves the durable prefix and any real error. When
+            # every window is short, keep draining within the original cutoff.
+            remaining=deadline-start
+            if remaining>=JPEG_WINDOW_SECONDS:
+                self.short_jpeg_since=None
+            else:
+                if self.short_jpeg_since is None:
+                    self.short_jpeg_since=start
+                if (remaining<ORIGINAL_GET_MIN_SECONDS or
+                        (start-self.short_jpeg_since<JPEG_STARVATION_SECONDS and
+                         not self.draining_backlog)):
+                    raise OriginalWindowEnded()
         activity = self.backup_activity
         if activity is not None:
             previous = activity[1]
@@ -705,6 +732,9 @@ class CompactCapture:
                 activity[1] = 0
         self.original_pending=progressed
         if not progressed:
+            self.retained_frames.clear()
+            self.draining_backlog=False
+            self.short_jpeg_since=None
             self.queue_recheck_at=time.monotonic()+EMPTY_QUEUE_RECHECK_SECONDS
         self.download_issue=None
         return progressed
@@ -819,6 +849,9 @@ class CompactCapture:
             observed_seq=seq
         with self.store.connect() as db:
             db.execute('DELETE FROM original_download WHERE camera=? AND sequence=? AND sha=?',(self.camera.origin,seq,source))
+        self.short_jpeg_since=None
+        if frame in self.retained_frames:
+            self.retained_frames.remove(frame)
         self._log_original('original_ack_resolution',at=now(),sequence=seq,frame_id=frame,
                            outcome=outcome,observed_sequence=observed_seq)
 

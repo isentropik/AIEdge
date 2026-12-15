@@ -339,7 +339,7 @@ class CompactTests(unittest.TestCase):
             self.assertTrue(self.worker.download(time.monotonic()+2))
             other=q.CompactCapture(self.store,self.camera,self.rec)
             with self.store.connect() as db:self.assertEqual(db.execute('SELECT length(body) FROM original_download').fetchone(),(1024,))
-            for _ in range((len(self.image)-1)//1024):other.download(time.monotonic()+2)
+            for _ in range((len(self.image)-1)//1024):other.download(time.monotonic()+3)
             with patch('lifecycle.lifecycle_event') as journal:
                 other.idle(threading.Event(),time.monotonic()+3)
             issue=other.download_issue
