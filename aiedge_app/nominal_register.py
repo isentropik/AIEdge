@@ -233,7 +233,10 @@ class AbsolutePublisher:
                                          store=store, document=snapshot['format'])
             if not current:
                 energy = tracked_gas.from_interval(energy, snapshot, now, max_age, store=store)
-            elif prior_energy and 'relative_value' in prior_energy and energy is not prior_energy:
+            elif (prior_energy and 'relative_value' in prior_energy and energy is not prior_energy
+                  and energy['status'] == 'new_baseline'):
+                # An independently reconciled register already includes the crop.
+                # Fall back to a simultaneous relative reading only without a link.
                 relative = tracked_gas.from_interval(prior_energy, snapshot, now, max_age)
                 if relative is not prior_energy and relative['event'] == energy['event'] and relative['sha'] == energy['sha']:
                     energy = dict(energy,total=relative['total'],status='tracking')

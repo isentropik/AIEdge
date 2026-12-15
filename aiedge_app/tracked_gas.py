@@ -19,7 +19,7 @@ def advance(prior, track, current, now, max_age, rate, *, store=None, document=N
     return from_measurement(prior, display, now, max_age, rate, store=store, document=document)
 
 
-def dial_path(store, document, prior, event, sha, stamp):
+def dial_path(store, document, prior, event, sha, stamp, *, credited=None):
     """Lowest reachable register band through the archived photos, starting at a counted level."""
     first = prior['event']
     if store is None or document is None or 'level' not in prior or not 0 < event-first <= 512:
@@ -45,6 +45,10 @@ def dial_path(store, document, prior, event, sha, stamp):
     if ((previous['source_sha256'],previous['captured_at']) != (prior['sha'],prior['at'])
             or (last['source_sha256'],last['captured_at']) != (sha,stamp)):
         return None
+    if credited is not None:
+        sample = samples.get(credited['event'])
+        if not sample or (sample[0]['source_sha256'],sample[0]['captured_at']) != (credited['sha'],credited['at']):
+            return None
     turn = min(Decimal(str(d['value_per_revolution'])) for d in document['dials'])
     rate = Decimal(str(document['maximum_rate_per_second']))
     level = Decimal(prior['level'])
@@ -63,6 +67,27 @@ def dial_path(store, document, prior, event, sha, stamp):
     return band
 
 
+def reconcile_crop(prior, display, identity, level, store, document):
+    """Return the reconciled total only when every exposure supports the same meter track."""
+    opening = prior.get('paired_register')
+    if (not opening or opening['identity'] != identity or document is None
+            or prior['identity'][:2] != ['relative',validate(document)[1]]
+            or not opening['event'] < prior['event'] <= display['event_id']):
+        return None
+    # A relative interval may have started after the last paired register.
+    # Its total already contains part of the movement in the register delta.
+    start = Decimal(opening['total'])
+    counted = Decimal(prior['total']) - start
+    movement = level - Decimal(opening['level'])
+    if not 0 <= counted <= movement:
+        return None
+    band = dial_path(store, document, opening, display['event_id'], display['source_sha256'],
+                     display['measured_at'], credited=prior)
+    if band is None or not band[0] <= level <= band[1]:
+        return None
+    return start + movement
+
+
 def from_measurement(prior, display, now, max_age, rate, *, store=None, document=None):
     if display.get("method") != METHOD or display.get("status") != "estimated":
         return prior
@@ -79,6 +104,12 @@ def from_measurement(prior, display, now, max_age, rate, *, store=None, document
         previous_at = datetime.fromisoformat(prior["at"])
         seconds = Decimal(str((stamp-previous_at).total_seconds()))
         rebaseline = 'relative_value' in prior or prior['identity'][:1] == ['position_repair']
+        if 'relative_value' in prior and seconds >= 0:
+            reconciled = reconcile_crop(prior, display, identity, level, store, document)
+            if reconciled is not None:
+                return dict(identity=identity,at=display['measured_at'],event=display['event_id'],
+                            sha=display['source_sha256'],level=str(level),total=str(reconciled),
+                            status='tracking',since=prior['since'])
         if (rebaseline and seconds==0 and prior['event']==display['event_id']
                 and prior['sha']==display['source_sha256']):
             # A crop can arrive before its saved recognition binding. Retry just the
@@ -161,16 +192,20 @@ def from_interval(prior, snapshot, now, max_age, *, store=None):
         if band is not None:
             delta = band[0] - Decimal(prior['level'])
             since = previous
-        elif store is not None:
-            opening = {k: prior[k] for k in ('identity','event','level','sha','at')}
     rate = Decimal(str(doc['maximum_rate_per_second']))
     if not 0 <= delta <= Decimal(str((at-since).total_seconds())) * rate:
         return prior
     result = dict(identity=identity, at=obs['captured_at'], event=head, sha=obs['source_sha256'],
                   relative_value=str(value), total=str(Decimal(prior['total'])+delta),
                   status='tracking', since=prior['since'])
-    if opening:
-        result['uncredited_from'] = opening
+    # Persist just one paired checkpoint, even across multiple crops or a
+    # process restart. Never inherit one across a change of segment or format.
+    if 'level' in prior and prior['identity'][:1] != ['position_repair']:
+        opening = {k: prior[k] for k in ('identity','event','level','sha','at','total')}
+    elif prior['identity'][:3] == identity[:3]:
+        opening = prior.get('paired_register')
+    if opening and head - opening['event'] <= 512:
+        result['paired_register'] = opening
     return result
 
 
