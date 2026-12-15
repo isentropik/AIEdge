@@ -11,6 +11,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
@@ -213,13 +214,14 @@ class PartialCompact(BodyTimeout):
         super().__init__(evidence, reset=reset)
         self.headers = headers
         self.prefix = prefix
+        self.reads = deque(maxlen=8)
 
 
 class OriginalWindowEnded(TimeoutError):
     """The next queue request did not start before capture reclaimed its time."""
 
 
-def read_replay_part(reply, headers, total, length):
+def read_replay_part(reply, headers, total, length, deadline):
     if (camera_header(reply.headers, 'Content-Type') != 'application/octet-stream' or
             camera_header(reply.headers, 'X-AIEdge-SHA256') != headers['X-AIEdge-SHA256'] or
             camera_header(reply.headers, 'X-AIEdge-Size') != str(total) or
@@ -229,9 +231,16 @@ def read_replay_part(reply, headers, total, length):
     # The firmware can resume at any byte. Keep only bytes from this bound
     # response. The assembled packet must still pass its SHA-256 before use.
     data = bytearray()
+    set_deadline = getattr(reply, 'set_body_deadline', None)
     while len(data) < length:
         remaining = length - len(data)
         try:
+            if data and set_deadline:
+                # A stalled range must leave time to ask for its missing suffix.
+                # Restart this idle timer on progress, never the packet deadline.
+                tick = time.monotonic()
+                idle = min(REPLAY_IDLE_SECONDS, max(1., (deadline-tick)/2))
+                set_deadline(min(deadline, tick+idle))
             block = reply.read1(remaining)
         except http.client.IncompleteRead as exc:
             if len(exc.partial) > remaining:
@@ -295,7 +304,7 @@ def request(camera,path,*,headers=None,body=None,deadline,limit,timing=None,repl
             raise ValueError('compact_response_length')
         expected=int(n)
         if path=='/api/v1/compact/part':
-            return reply.headers, read_replay_part(reply, headers, replay_total, limit)
+            return reply.headers, read_replay_part(reply, headers, replay_total, limit, deadline)
         if path=='/api/v1/compact':
             packet_sha=camera_header(reply.headers,'X-AIEdge-SHA256')
             if camera_header(reply.headers,'Content-Type')!='application/x-aiedge-q25' or not sha(packet_sha):
@@ -334,25 +343,37 @@ def request(camera,path,*,headers=None,body=None,deadline,limit,timing=None,repl
         return reply.headers,data
 
 
+def _fetch_range(camera, partial, offset, deadline):
+    total = partial.evidence['expected_bytes']
+    size = min(REPLAY_CHUNK,total-offset)
+    start = time.monotonic()
+    count = 0
+    try:
+        headers, chunk = request(camera, '/api/v1/compact/part',
+            deadline=deadline, limit=size, replay_total=total,
+            headers={'X-AIEdge-SHA256':partial.evidence['expected_sha256'],'X-AIEdge-Offset':str(offset)})
+        count = len(chunk) if chunk is not None else 0
+        return headers, chunk
+    finally:
+        partial.reads.append(dict(offset=offset,requested=size,received=count,
+            budget_ms=round(max(0,deadline-start)*1000),elapsed_ms=round((time.monotonic()-start)*1000)))
+
+
 def resume_compact(camera, partial, deadline, *, post_header_seconds=0, slot_end=None):
     left = partial.evidence['expected_bytes'] - len(partial.prefix)
     start = time.monotonic()
     # Read-only GETs have no lighting delay. Allow for latency observed on the POST.
     part_budget = max(REPLAY_PART_SECONDS, min(8, post_header_seconds - LIGHT_SETTLE_SECONDS))
     if (slot_end is not None and 1 <= slot_end-start < 2*REPLAY_PART_SECONDS
-            and REPLAY_CHUNK < left <= 2*REPLAY_CHUNK):
-        # The two final offsets are known from the bound length and packet digest.
-        # Overlap connection/response latency. Only the main thread assembles bytes.
-        total = partial.evidence['expected_bytes']
+            and REPLAY_CHUNK < left):
+        # Overlap the first two GETs even when a third range will be needed.
+        # Only one speculative GET. Assemble in order and verify all overlaps.
         offset = len(partial.prefix) + REPLAY_CHUNK
         # A device can serialize the two replies. Allow the pair the same total
         # time as sequential reads so a queued reply need not be requested again.
         pair_deadline = min(deadline, start+2*part_budget)
         with ThreadPoolExecutor(max_workers=1) as pool:
-            future = pool.submit(request, camera, '/api/v1/compact/part',
-                                 deadline=pair_deadline, limit=total-offset,
-                                 replay_total=total, headers={'X-AIEdge-SHA256':partial.evidence['expected_sha256'],
-                                                              'X-AIEdge-Offset':str(offset)})
+            future = pool.submit(_fetch_range, camera, partial, offset, pair_deadline)
             return _resume_ranges(camera, partial, deadline, part_budget, offset, future, pair_deadline)
     return _resume_ranges(camera, partial, deadline, part_budget)
 
@@ -369,8 +390,6 @@ def _resume_ranges(camera, partial, deadline, part_budget, prefetched_offset=Non
         if start >= deadline:
             partial.replay = (reason,len(data),requests)
             raise partial
-        offset = str(len(data))
-        length = min(REPLAY_CHUNK, expected - len(data))
         # One slow GET must leave time for another read of the identical offset.
         part_deadline = pair_deadline or min(deadline, start + part_budget)
         pair_deadline = None
@@ -385,9 +404,7 @@ def _resume_ranges(camera, partial, deadline, part_budget, prefetched_offset=Non
                 chunk = chunk[overlap:]
             else:
                 requests += 1
-                headers, chunk = request(camera, '/api/v1/compact/part', deadline=part_deadline, limit=length,
-                                         replay_total=expected,
-                                         headers={'X-AIEdge-SHA256': packet_sha, 'X-AIEdge-Offset': offset})
+                headers, chunk = _fetch_range(camera, partial, len(data), part_deadline)
             if headers is None:
                 raise ValueError('compact_replay_metadata')
         except (OSError,http.client.HTTPException,ValueError) as exc:
@@ -516,6 +533,19 @@ class CompactCapture:
                 if retained and error.replay[0] in ('deadline','timeout','short_body','connection_error'):
                     error.evidence['original_retained'] = True
                     self.original_pending = True
+                # A transfer failure can finish inside the slot. In that case
+                # the scheduler has no overrun to log. Keep timings, never bytes.
+                if slot_end is not None:
+                    from lifecycle import lifecycle_event
+                    try:
+                        lifecycle_event('compact_replay_failed',attempt_id=getattr(self.store,'active_capture_attempt',None),
+                            reason=error.replay[0],offset=error.replay[1],requests=error.replay[2],
+                            expected_bytes=error.evidence['expected_bytes'],received_bytes=len(error.prefix),
+                            headers_ms=round((transport['headers_at']-posted)*1000),
+                            initial_body_ms=round((replay_start-transport['headers_at'])*1000),
+                            replay_ms=round((time.monotonic()-replay_start)*1000),reads=list(error.reads))
+                    except OSError:
+                        pass
                 raise
             finally:
                 if phases is not None:
