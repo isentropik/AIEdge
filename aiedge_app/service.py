@@ -64,6 +64,16 @@ def publication_state(store,recognition,reading_format,consumption,photo_registe
         snapshot['_photo_register'] = photo_register.check(snapshot, inference)
     return snapshot
 
+def mqtt_publication_state(store, recognition, reading_format, consumption, photo_register=None):
+    snapshot = publication_state(store, recognition, reading_format, consumption, photo_register)
+    first = snapshot['_timing_event_id']
+    last = snapshot['_pending_energy_head']
+    if type(first) is int and type(last) is int and first < last:
+        # A frame arrived during assembly. Rebuild once from scratch, including
+        # admission, format and accounting. Never splice the two snapshots.
+        return publication_state(store, recognition, reading_format, consumption, photo_register)
+    return snapshot
+
 def handler(store,ingress,collector,recognition=None,setup=None,reading_format=None,mqtt_output=None,configuration=None,consumption=None,consumption_error=None,reviews=None,camera_setup=None,archive=None,trial=None,retention=None,gas_trend=None,gas_periods=None,chart_hours=None):
     from review_store import ReviewConflict
     from archive import ArchiveConflict
@@ -528,7 +538,7 @@ def run_service(stop_signals):
     if mqtt_enabled:
         from daily_mqtt import DailyPublisher
         from mqtt_output import MqttOutput
-        def publication_snapshot():return publication_state(store,recognition,reading_format,consumption,photo_register)
+        def publication_snapshot():return mqtt_publication_state(store,recognition,reading_format,consumption,photo_register)
         try:
             daily = DailyPublisher(store, options.get('daily_evidence_policy'),
                                    checkpoint=Path(args.data) / 'daily-supported-source.json')
