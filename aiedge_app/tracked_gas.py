@@ -304,6 +304,12 @@ def waiting_after_clock_step(snapshot, track, originals):
             or pending.get('reason') not in ('consumption_waiting_for_recognition',
                                              'consumption_waiting_for_latest_capture')):
         return False
+    return _clock_path(snapshot, track, originals, head, segment, pending)
+
+
+def _clock_path(snapshot, track, originals, head, segment, evidence, baseline=None):
+    """Prove one UTC break followed by continuous frames. Never estimate a delta."""
+    pending = evidence
     try:
         source = track['source']
         start = source['event_id']
@@ -327,6 +333,8 @@ def waiting_after_clock_step(snapshot, track, originals):
                                 'WHERE segment_id=? AND format_id=?',(segment,source['format_id'])).fetchone()
             if not active or active[0] > start+1:
                 return False
+            if baseline is not None and active[0] != start+1:
+                return False
             links = db.execute('SELECT first_event FROM consumption_segment_links '
                                'WHERE first_event>? AND first_event<=?',(start,head)).fetchall()
             if active[0] == start+1:
@@ -346,6 +354,13 @@ def waiting_after_clock_step(snapshot, track, originals):
                 or rows[-1][4:] != (latest.get('captured_at'),latest.get('sha256'))
                 or rows[waiting-start][5] != pending['source_sha256']):
             return False
+        if baseline is not None:
+            current = baseline['source']
+            if (not start < current['event_id'] <= head
+                    or rows[current['event_id']-start] != tuple(current[k] for k in keys)
+                    or rows[1][4:] != (baseline['display']['anchor_measured_at'],
+                                       baseline['display']['anchor_source_sha256'])):
+                return False
         clocks = [dict(zip(keys,row)) for row in rows]
         # Only one forward UTC adjustment immediately after the last estimate.
         # All newer pairs must be continuous. Keep the original clock rejection.
@@ -354,6 +369,53 @@ def waiting_after_clock_step(snapshot, track, originals):
                 and all(interval(a,b)['state']=='continuous' for a,b in zip(clocks[1:],clocks[2:])))
     except (sqlite3.Error, OSError, TypeError, ValueError, IndexError, KeyError, OverflowError):
         return False
+
+
+def clock_baseline_display(snapshot, originals, previous, prior, motion, energy, shown, now, max_age):
+    """Keep a previously published total at its old timestamp while the new anchor settles."""
+    try:
+        if (not originals or not previous or not prior or not shown or not motion
+                or energy.get('status') != 'new_baseline' or prior['status'] != 'tracking'
+                or energy['total'] != prior['total'] or energy['since'] != prior['since']
+                or previous.get('needs_confirmation') or previous.get('recover_through_event')
+                or motion.get('needs_confirmation') or motion.get('recover_through_event')
+                or not 0 <= (now-datetime.fromisoformat(prior['at'])).total_seconds() <= max_age):
+            return None
+        counter = payload(prior)
+        held = dict(counter, status='held_at_last_reading', reason='capture_clock_utc_discontinuity')
+        if shown not in (counter, held):
+            return None
+        for track, checkpoint in ((previous, prior), (motion, energy)):
+            point, source = track['display'], track['source']
+            if (point['method'] != METHOD or point['status'] != 'estimated'
+                    or not matches_measurement(point, source)
+                    or source['context_id'] != originals.recognition.observation_context
+                    or source['format_id'] != validate(snapshot['format'])[1]
+                    or (point['event_id'], point['source_sha256'], point['measured_at'], str(point['value_ft3']))
+                       != (checkpoint['event'], checkpoint['sha'], checkpoint['at'], checkpoint['level'])
+                    or [point[k] for k in ('anchor_event_id','anchor_source_sha256','anchor_measured_at')]
+                       != checkpoint['identity']):
+                return None
+        head = snapshot['_timing_event_id']
+        segment = snapshot['_publication_segment_id']
+        evidence = snapshot.get('consumption') or snapshot.get('_pending_range') or {}
+        if (not segment or type(head) is not int or energy['identity'][0] != prior['event']+1
+                or evidence.get('segment_id') != segment or originals.store.publication_blocked(head)):
+            return None
+        if evidence.get('state') == 'pending':
+            if (snapshot.get('_pending_energy_head') != head or evidence['event_id'] < energy['event']
+                    or evidence.get('reason') not in ('consumption_waiting_for_recognition',
+                                                      'consumption_waiting_for_latest_capture')):
+                return None
+        elif (evidence.get('state') not in ('anchored','estimated','within_noise','bounded','ambiguous')
+              or evidence.get('observation_accepted') is not True or evidence.get('event_id') != head
+              or head != energy['event']):
+            return None
+        if _clock_path(snapshot, previous, originals, head, segment, evidence, motion):
+            return held
+    except (sqlite3.Error, OSError, TypeError, ValueError, IndexError, KeyError, OverflowError):
+        return None
+    return None
 
 
 def at_relative_origin(snapshot, energy, originals):

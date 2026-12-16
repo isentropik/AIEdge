@@ -157,6 +157,7 @@ class AbsolutePublisher:
         self.originals = None
         self.sent = None
         self.displayed = None
+        self.clock_hold = None
 
     def publish(self, output, obs, snapshot):
         if not self.repair_checked:
@@ -269,6 +270,8 @@ class AbsolutePublisher:
                 display = dict(value_ft3=None,event_id=None,source_sha256=None,measured_at=None,
                                status='unavailable',reason='recovering_archived_position')
         observed = snapshot.get('_observed_energy_interval') or {}
+        hold = self.clock_hold
+        self.clock_hold = None
         if (energy and 'relative_value' in energy
                 and 0 <= (now-datetime.fromisoformat(energy['at'])).total_seconds() <= max_age):
             counter = tracked_gas.payload(energy)
@@ -286,7 +289,21 @@ class AbsolutePublisher:
             held = dict(counter,status='held_at_last_reading',reason='capture_clock_utc_discontinuity')
             prior_counter = self.displayed[1].get('tracked_gas') if self.displayed and self.displayed[0] == key else None
             known = counter['value_ft3'] is not None and prior_counter in (counter,held)
-            if current or (known and (tracked_gas.at_relative_origin(snapshot, energy, self.originals)
+            if energy['status'] == 'new_baseline':
+                # The new baseline is saved unchanged. Only the display can retain
+                # a known total, without assigning it the new photo or a new time.
+                old = (prior or {}).get('absolute_motion')
+                before = prior_energy
+                if hold and hold[0] == key and hold[1] == energy:
+                    old, before = hold[2:]
+                visible = tracked_gas.clock_baseline_display(
+                    snapshot, self.originals, old, before, motion, energy, prior_counter, now, max_age)
+                if visible:
+                    self.clock_hold = (key, energy, old, before)
+                    display = dict(display, tracked_gas=visible)
+                elif current:
+                    display = dict(display, tracked_gas=counter)
+            elif current or (known and (tracked_gas.at_relative_origin(snapshot, energy, self.originals)
                                       or tracked_gas.awaiting_accounting(snapshot, motion, self.originals))):
                 display = dict(display, tracked_gas=counter)
             elif known and tracked_gas.waiting_after_clock_step(snapshot, motion, self.originals):
