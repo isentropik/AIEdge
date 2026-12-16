@@ -9,6 +9,43 @@ from dial_travel import phases
 from nominal_motion import step
 from reading_format import validate
 
+# Keep the credits for a short run of crops, long enough for a delayed
+# register to land behind the counter. Never expose these in an MQTT payload.
+CREDIT_HISTORY = 16
+
+
+def pair_late_register(prior, track, segment, document, now, max_age):
+    """Pair a delayed meter level with the total already recorded at that photo."""
+    if (not segment or not track or track.get('needs_confirmation') or track.get('recover_through_event')
+            or prior.get('status') != 'tracking' or not prior.get('recent_credits')
+            or prior['identity'][:3] != ['relative', validate(document)[1], segment]):
+        return prior
+    display = track['display']
+    if (display.get('method') != METHOD or display.get('status') != 'estimated'
+            or not matches_measurement(display, track['source'])
+            or display['event_id'] >= prior['event']):
+        return prior
+    stamp = datetime.fromisoformat(display['measured_at'])
+    if (stamp.tzinfo is None or stamp >= datetime.fromisoformat(prior['at'])
+            or not 0 <= (now-stamp).total_seconds() <= max_age):
+        return prior
+    identity = [display[k] for k in ('anchor_event_id','anchor_source_sha256','anchor_measured_at')]
+    opening = prior.get('paired_register')
+    # Retain the earliest pair on this anchor so intervening uncredited
+    # movement is not lost when a second late reading arrives.
+    if opening and opening['identity'] == identity:
+        return prior
+    level = Decimal(display['value_ft3'])
+    if not level.is_finite() or level < 0:
+        return prior
+    for credit in prior['recent_credits']:
+        if (credit['event'] == display['event_id'] and credit['sha'] == display['source_sha256']
+                and credit['at'] == display['measured_at']):
+            # No credit here. reconcile_crop checks the complete path, the
+            # closing level and how much has already been counted.
+            return dict(prior, paired_register=dict(credit, identity=identity, level=str(level)))
+    return prior
+
 
 def advance(prior, track, current, now, max_age, rate, *, store=None, document=None):
     if not current or not track or rate is None:
@@ -141,6 +178,31 @@ def from_measurement(prior, display, now, max_age, rate, *, store=None, document
                 since=prior["since"] if prior else display["measured_at"])
 
 
+def flat_handoff(prior, energy, previous, segment, store, document):
+    """Keep a credited counter if two verified, equal register readings bracket its last crop."""
+    if (not previous or previous.get('needs_confirmation') or previous.get('recover_through_event')
+            or not segment or prior.get('status') != 'tracking' or energy['status'] != 'new_baseline'
+            or prior['identity'][:3] != ['relative', validate(document)[1], segment]):
+        return energy
+    display = previous['display']
+    if (display.get('method') != METHOD or display.get('status') != 'estimated'
+            or not matches_measurement(display, previous['source'])
+            or not display['event_id'] < prior['event'] < energy['event']
+            or not datetime.fromisoformat(display['measured_at']) < datetime.fromisoformat(prior['at']) < datetime.fromisoformat(energy['at'])
+            or [display[k] for k in ('anchor_event_id','anchor_source_sha256','anchor_measured_at')] != energy['identity']
+            or Decimal(display['value_ft3']) != Decimal(energy['level'])):
+        return energy
+    # A late register can be behind the credited crop but on the new side of
+    # a real gap. Validate the entire post-gap interval including the crop.
+    # Never add a register difference or carry a reading across that gap.
+    opening = dict(event=display['event_id'], sha=display['source_sha256'],
+                   at=display['measured_at'], level=display['value_ft3'])
+    band = dial_path(store, document, opening, energy['event'], energy['sha'], energy['at'], credited=prior)
+    if band is None or not band[0] <= Decimal(energy['level']) <= band[1]:
+        return energy
+    return dict(energy, total=prior['total'], status='tracking')
+
+
 def payload(record):
     return dict(value_ft3=record["total"] if record["status"]!="new_baseline" else None,
                 measured_at=record["at"], event_id=record["event"], since=record["since"],
@@ -198,8 +260,12 @@ def from_interval(prior, snapshot, now, max_age, *, store=None):
     result = dict(identity=identity, at=obs['captured_at'], event=head, sha=obs['source_sha256'],
                   relative_value=str(value), total=str(Decimal(prior['total'])+delta),
                   status='tracking', since=prior['since'])
-    # Persist just one paired checkpoint, even across multiple crops or a
-    # process restart. Never inherit one across a change of segment or format.
+    # Persist crop totals in the existing checkpoint transaction. A reset
+    # of the relative dial origin can occur inside one continuous segment.
+    # Keep totals across that reset, never across a segment or format change.
+    if prior['identity'][:3] == identity[:3]:
+        credit = {k:prior[k] for k in ('event','sha','at','total')}
+        result['recent_credits'] = (prior.get('recent_credits', []) + [credit])[-CREDIT_HISTORY:]
     if 'level' in prior and prior['identity'][:1] != ['position_repair']:
         opening = {k: prior[k] for k in ('identity','event','level','sha','at','total')}
     elif prior['identity'][:3] == identity[:3]:

@@ -233,6 +233,9 @@ class AbsolutePublisher:
                                          store=store, document=snapshot['format'])
             if not current:
                 energy = tracked_gas.from_interval(energy, snapshot, now, max_age, store=store)
+            elif prior_energy and energy is prior_energy and 'relative_value' in prior_energy:
+                energy = tracked_gas.pair_late_register(
+                    prior_energy, motion, snapshot.get('_publication_segment_id'), snapshot['format'], now, max_age)
             elif (prior_energy and 'relative_value' in prior_energy and energy is not prior_energy
                   and energy['status'] == 'new_baseline'):
                 # An independently reconciled register already includes the crop.
@@ -240,6 +243,10 @@ class AbsolutePublisher:
                 relative = tracked_gas.from_interval(prior_energy, snapshot, now, max_age)
                 if relative is not prior_energy and relative['event'] == energy['event'] and relative['sha'] == energy['sha']:
                     energy = dict(energy,total=relative['total'],status='tracking')
+                else:
+                    energy = tracked_gas.flat_handoff(
+                        prior_energy, energy, prior.get('absolute_motion'),
+                        snapshot.get('_publication_segment_id'), store, snapshot['format'])
             if energy:
                 record['tracked_gas'] = energy
             if not motion and not record['state']:

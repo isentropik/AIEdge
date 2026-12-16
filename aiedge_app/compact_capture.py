@@ -30,6 +30,7 @@ PACKET_LIMIT = 32768
 ORIGINAL_LIMIT = 262144
 REPLAY_CHUNK = 2048
 REPLAY_IDLE_SECONDS = 2
+REPLAY_SUFFIX_IDLE_SECONDS = 0.45
 REPLAY_PART_SECONDS = 4
 COMPACT_CYCLE_SECONDS = 30
 # Return the socket and record the outcome before the next scheduled start.
@@ -244,6 +245,11 @@ def read_replay_part(reply, headers, total, length, deadline):
                 # Restart this idle timer on progress, never the packet deadline.
                 tick = time.monotonic()
                 idle = min(REPLAY_IDLE_SECONDS, max(1., (deadline-tick)/2))
+                # A nearly complete range (including a short final range)
+                # can leave just enough time to fetch its missing suffix.
+                if (remaining <= length // 4
+                        and 1 < deadline - tick < REPLAY_PART_SECONDS):
+                    idle = min(idle, REPLAY_SUFFIX_IDLE_SECONDS)
                 set_deadline(min(deadline, tick+idle))
             block = reply.read1(remaining)
         except http.client.IncompleteRead as exc:
@@ -327,6 +333,11 @@ def request(camera,path,*,headers=None,body=None,deadline,limit,timing=None,repl
                         if data and slot_end is not None:
                             # Once the packet and prefix are known, reserve time for tail reads.
                             idle = min(idle, max(1., (slot_end-tick)/4))
+                            # When a retained packet can finish in one pair,
+                            # reserve room for a retry if either reply stalls.
+                            if (retained_slot and REPLAY_CHUNK < expected-len(data) <= 2*REPLAY_CHUNK
+                                    and 2 < deadline-tick < REPLAY_PART_SECONDS):
+                                idle = min(idle, REPLAY_SUFFIX_IDLE_SECONDS)
                         set_deadline(min(deadline, tick+idle))
                     block=reply.read1(expected-len(data))
                     if not block:raise ConnectionResetError('compact body ended early')
@@ -378,11 +389,11 @@ def resume_compact(camera, partial, deadline, *, post_header_seconds=0, slot_end
         pair_deadline = min(deadline, start+2*part_budget)
         with ThreadPoolExecutor(max_workers=1) as pool:
             future = pool.submit(_fetch_range, camera, partial, offset, pair_deadline)
-            return _resume_ranges(camera, partial, deadline, part_budget, offset, future, pair_deadline)
+            return _resume_ranges(camera, partial, deadline, part_budget, offset, future, pair_deadline, pool)
     return _resume_ranges(camera, partial, deadline, part_budget)
 
 
-def _resume_ranges(camera, partial, deadline, part_budget, prefetched_offset=None, prefetched=None, pair_deadline=None):
+def _resume_ranges(camera, partial, deadline, part_budget, prefetched_offset=None, prefetched=None, pair_deadline=None, pool=None):
     expected = partial.evidence['expected_bytes']
     packet_sha = partial.evidence['expected_sha256']
     data = bytearray(partial.prefix)
@@ -391,11 +402,34 @@ def _resume_ranges(camera, partial, deadline, part_budget, prefetched_offset=Non
     reason = 'deadline'
     while len(data) < expected:
         start = time.monotonic()
-        if start >= deadline:
+        # A retry can reach the prefetched bytes at the deadline. Consume
+        # only an already completed result. Do not start new I/O or wait.
+        ready = (prefetched is not None and len(data) >= prefetched_offset
+                 and prefetched.done())
+        if start >= deadline and not ready:
             partial.replay = (reason,len(data),requests)
             raise partial
+        # A clean first pair may still leave a full range and a short tail.
+        # Start the last two together under the same packet deadline. Never
+        # speculate again after a short read, retry, or outstanding request.
+        if (pool is not None and prefetched is None and requests == 2
+                and len(data) == len(partial.prefix) + 2 * REPLAY_CHUNK
+                and REPLAY_CHUNK < expected - len(data) <= 2 * REPLAY_CHUNK
+                and deadline - start >= 1):
+            prefetched_offset = len(data) + REPLAY_CHUNK
+            pair_deadline = min(deadline, start + 2 * part_budget)
+            prefetched = pool.submit(_fetch_range, camera, partial, prefetched_offset, pair_deadline)
+            requests += 1
         # One slow GET must leave time for another read of the identical offset.
         part_deadline = pair_deadline or min(deadline, start + part_budget)
+        # A silent first read prevents use of even a successful second read.
+        # For one final scheduled pair, reserve enough time to retry the
+        # leading offset and fetch a short suffix after the ordinary backoff.
+        # Only the first attempt is shortened. Never extend the packet budget.
+        if (pool is not None and pair_deadline is not None and requests == 1
+                and REPLAY_CHUNK < expected - len(data) <= 2 * REPLAY_CHUNK
+                and 2.75 <= part_deadline - start < REPLAY_PART_SECONDS):
+            part_deadline = start + (part_deadline - start) * .55
         pair_deadline = None
         try:
             if prefetched is not None and len(data) >= prefetched_offset:
