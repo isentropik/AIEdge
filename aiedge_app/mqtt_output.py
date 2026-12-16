@@ -275,10 +275,13 @@ class MqttOutput:
             delivered = self.gas_sensors.absolute.displayed
             if self.overview_format and delivered and delivered[0] == self.config['unique_id']:
                 self.overview_absolute = self.overview_format, delivered[1]
+        if obs is None and self.daily:
+            from mqtt_consumption import pending_segment_range
+            obs=pending_segment_range(snapshot,getattr(self.daily,'store',None),max(90,self.interval*3))
         prior=self.last_acknowledged_estimate
         if obs and prior and prior['segment_id']==obs['segment_id'] and prior['format_id']==obs['format_id'] and prior['event_id']<=obs['event_id']:
             obs['last_acknowledged_estimate']=prior
-        key=(obs['segment_id'],obs['event_id'],obs['source_sha256']) if obs else 'offline'
+        key=(obs['segment_id'],obs['event_id'],obs['source_sha256'],'pending_event_id' in obs) if obs else 'offline'
         if key!=self.range_key:
             self._publish(topic,json.dumps(obs or {},allow_nan=False))
             self.range_key=key

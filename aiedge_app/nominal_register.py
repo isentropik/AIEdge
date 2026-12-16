@@ -233,6 +233,9 @@ class AbsolutePublisher:
                                          store=store, document=snapshot['format'])
             if not current:
                 energy = tracked_gas.from_interval(energy, snapshot, now, max_age, store=store)
+            elif prior_energy and energy is prior_energy and 'relative_value' in prior_energy:
+                energy = tracked_gas.pair_late_register(
+                    prior_energy, motion, snapshot.get('_publication_segment_id'), snapshot['format'], now, max_age)
             elif (prior_energy and 'relative_value' in prior_energy and energy is not prior_energy
                   and energy['status'] == 'new_baseline'):
                 # An independently reconciled register already includes the crop.
@@ -240,6 +243,10 @@ class AbsolutePublisher:
                 relative = tracked_gas.from_interval(prior_energy, snapshot, now, max_age)
                 if relative is not prior_energy and relative['event'] == energy['event'] and relative['sha'] == energy['sha']:
                     energy = dict(energy,total=relative['total'],status='tracking')
+                else:
+                    energy = tracked_gas.flat_handoff(
+                        prior_energy, energy, prior.get('absolute_motion'),
+                        snapshot.get('_publication_segment_id'), store, snapshot['format'])
             if energy:
                 record['tracked_gas'] = energy
             if not motion and not record['state']:
@@ -276,11 +283,16 @@ class AbsolutePublisher:
                 and energy['level'] == str(display['value_ft3'])
                 and 0 <= (now-datetime.fromisoformat(energy['at'])).total_seconds() <= max_age):
             counter = tracked_gas.payload(energy)
-            if current or (counter['value_ft3'] is not None and self.displayed
-                           and self.displayed[0] == key and self.displayed[1].get('tracked_gas') == counter
-                           and (tracked_gas.at_relative_origin(snapshot, energy, self.originals)
-                                or tracked_gas.awaiting_accounting(snapshot, motion, self.originals))):
+            held = dict(counter,status='held_at_last_reading',reason='capture_clock_utc_discontinuity')
+            prior_counter = self.displayed[1].get('tracked_gas') if self.displayed and self.displayed[0] == key else None
+            known = counter['value_ft3'] is not None and prior_counter in (counter,held)
+            if current or (known and (tracked_gas.at_relative_origin(snapshot, energy, self.originals)
+                                      or tracked_gas.awaiting_accounting(snapshot, motion, self.originals))):
                 display = dict(display, tracked_gas=counter)
+            elif known and tracked_gas.waiting_after_clock_step(snapshot, motion, self.originals):
+                # Pure display hold. Do not change the stored counter, its event,
+                # freshness, status in the checkpoint, or the first post-gap delta.
+                display = dict(display, tracked_gas=held)
         if self.displayed != (key, display):
             output._publish(output.base+'/absolute_nominal', json.dumps(display,allow_nan=False), True)
             self.displayed = key, display

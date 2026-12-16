@@ -51,6 +51,15 @@ def publication_state(store,recognition,reading_format,consumption,photo_registe
                      event is not None and accounted['event_id']<event))),
             '_daily_publication_pending':daily_pending,'latest':latest,'reading':reading,'consumption':consumption_public,'format':saved['format'],'_timing_event_id':event,
             '_publication_segment_id':accounted.get('segment_id') if accounted else None}
+    # Keep the waiting event's identity private. When recognition trails the
+    # capture queue it cannot be the new photo's reading or advance Energy.
+    if (not blocked and event is not None and after == event and accounted
+            and accounted.get('state') == 'pending'
+            and type(accounted.get('event_id')) is int and accounted['event_id'] < event
+            and accounted.get('reason') in ('consumption_waiting_for_recognition',
+                                           'consumption_waiting_for_latest_capture')):
+        snapshot['_pending_range'] = {key: accounted.get(key) for key in (
+            'state', 'reason', 'event_id', 'source_sha256', 'format_id', 'segment_id', 'observation_context')}
     if photo_register is not None and consumption_public is not None:
         snapshot['_photo_register'] = photo_register.check(snapshot, inference)
     return snapshot

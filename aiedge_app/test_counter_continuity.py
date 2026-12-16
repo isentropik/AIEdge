@@ -15,6 +15,106 @@ import tracked_gas as gas
 import test_energy_handoff as fixtures
 
 
+class ClockHoldTests(unittest.TestCase):
+    def setUp(self):
+        from datetime import timedelta, timezone
+        from test_tracked_gas import pending_fixture
+        from absolute_motion import METHOD
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.path = Path(temp.name)/'counter.sqlite'
+        doc = dict(version=1,pipeline_id='a'*64,unit='ft3',maximum_rate_per_second=.47,
+                   dials=[dict(index=0,value_per_revolution=5,position_error=.01)])
+        self.origin = datetime.now(timezone.utc)-timedelta(seconds=35)
+        photos = []
+        for event,offset in enumerate((0,9.558,19.558),1):
+            at = (self.origin+timedelta(seconds=offset)).isoformat()
+            photos.append(dict(event_id=event,frame_id=str(event),captured_at=at,received_at=at,sha256=str(event)*64))
+        sources,self.originals = pending_fixture(temp.name,doc,photos)
+        self.store=self.originals.store
+        with self.store.connect() as db:
+            db.execute("UPDATE capture_clocks SET monotonic_us=monotonic_us+442000 WHERE frame_id!='1'")
+        self.display = dict(event_id=1,source_sha256='1'*64,measured_at=photos[0]['captured_at'],
+                            value_ft3='2500',method=METHOD,status='estimated',anchor_event_id=1,
+                            anchor_source_sha256='1'*64,anchor_measured_at=photos[0]['captured_at'])
+        self.track=dict(source=sources[1],display=self.display)
+        self.wait=dict(state='pending',reason='consumption_waiting_for_recognition',event_id=2,
+                       source_sha256=photos[1]['sha256'],segment_id='segment',
+                       format_id=sources[1]['format_id'],observation_context='ctx')
+        self.snap=dict(format=doc,_pending_energy_head=3,_timing_event_id=3,_pending_range=self.wait,
+                       _publication_segment_id='segment',latest=photos[2])
+
+    def test_held_counter_is_never_a_delta_or_a_fresh_reading(self):
+        from datetime import timedelta
+        sent=[]
+        output=SimpleNamespace(base='meter',interval=10,config={'unique_id':'id'},
+                               _publish=lambda topic,body,retain:sent.append(json.loads(body)))
+        pub=AbsolutePublisher(self.path)
+        pub.repair_checked=pub.position_checked=True
+        pub.originals=self.originals
+        def emit(current,snapshot):
+            with patch('nominal_register.transition',return_value=({'state':None},None)), \
+                 patch('nominal_register.photo_projection',return_value=(None,False)), \
+                 patch('nominal_register.project',return_value=(self.track,current)):
+                pub.publish(output,{},snapshot)
+        emit(True,self.snap)
+        before=sent[-1]['tracked_gas']
+        self.assertFalse(gas.awaiting_accounting(self.snap,self.track,self.originals))
+        emit(False,self.snap)
+        self.assertEqual(sent[-1]['tracked_gas'],dict(before,status='held_at_last_reading',
+                         reason='capture_clock_utc_discontinuity'))
+        emit(False,self.snap)
+        self.assertEqual(len(sent),2)
+        with closing(sqlite3.connect(self.path)) as db:
+            stored=json.loads(db.execute('SELECT record FROM nominal_register').fetchone()[0])
+            self.assertEqual(gas.payload(stored['tracked_gas']),before)
+        with patch('nominal_register.datetime',wraps=datetime) as clock:
+            clock.now.return_value=self.origin+timedelta(seconds=91)
+            emit(False,self.snap)
+        self.assertNotIn('tracked_gas',sent[-1])
+        emit(False,self.snap)
+        self.assertNotIn('tracked_gas',sent[-1])
+
+    def test_rejects_breaks_missing_photos_and_mismatched_evidence(self):
+        def held(snap):
+            return gas.waiting_after_clock_step(snap,self.track,self.originals)
+        self.assertTrue(held(self.snap))
+        for change in (dict(source_sha256='wrong'),dict(observation_context='changed'),dict(state='rejected')):
+            self.assertFalse(held(dict(self.snap,_pending_range=dict(self.wait,**change))))
+        for change in (dict(_pending_energy_head=None),dict(latest={}),dict(_publication_segment_id='other')):
+            self.assertFalse(held(dict(self.snap,**change)))
+        for sql in ("INSERT INTO capture_failure_boundaries VALUES(1,1,'timeout','unknown')",
+                    "INSERT INTO consumption_segment_links VALUES(2)",
+                    "UPDATE capture_clocks SET clock_id='reset' WHERE frame_id='2'",
+                    "UPDATE capture_clocks SET monotonic_us=0 WHERE frame_id='2'",
+                    "UPDATE frames SET sha256='bad' WHERE frame_id='1'",
+                    "UPDATE frames SET captured_at='2020-01-01T00:00:00+00:00' WHERE frame_id!='1'",
+                    "DELETE FROM capture_clocks WHERE frame_id='2'",
+                    "UPDATE capture_clocks SET monotonic_us=monotonic_us+1000000 WHERE frame_id='3'"):
+            with self.subTest(sql=sql),self.store.connect() as db:
+                with closing(sqlite3.connect(':memory:')) as original:
+                    db.backup(original)
+                    db.execute(sql)
+                    db.commit()
+                    try:
+                        self.assertFalse(held(self.snap))
+                    finally:
+                        original.backup(db)
+            self.assertTrue(held(self.snap))
+
+    def test_confirmed_boundary_only_allows_timestamped_hold(self):
+        with self.store.connect() as db:
+            db.execute('ALTER TABLE consumption_segment_links ADD COLUMN segment_id TEXT')
+            db.execute('ALTER TABLE consumption_segment_links ADD COLUMN unresolved_gap_reason TEXT')
+            db.execute("INSERT INTO consumption_segment_links VALUES(2,'segment','capture_clock_utc_discontinuity')")
+            db.execute('UPDATE consumption_segments SET first_event=2')
+        self.assertTrue(gas.waiting_after_clock_step(self.snap,self.track,self.originals))
+        self.assertFalse(gas.awaiting_accounting(self.snap,self.track,self.originals))
+        with self.store.connect() as db:
+            db.execute("UPDATE consumption_segment_links SET unresolved_gap_reason='capture_failure'")
+        self.assertFalse(gas.waiting_after_clock_step(self.snap,self.track,self.originals))
+
+
 class CounterContinuityTests(unittest.TestCase):
     def setUp(self):
         self.fixture = fixtures.HandoffTests()
@@ -101,6 +201,58 @@ class CounterContinuityTests(unittest.TestCase):
                         dict(crop,paired_register=dict(crop['paired_register'],identity=[1,'different','time']))):
             self.assertEqual(self.absolute(altered,7,'101.5')['status'],'new_baseline')
 
+    def late_track(self, event):
+        source = self.samples[event][0]
+        anchor = self.samples[3][0]
+        return dict(source=source, display=dict(method=gas.METHOD, status='estimated',
+                    event_id=event, measured_at=source['captured_at'],source_sha256=source['source_sha256'],
+                    value_ft3=str(100+(event-1)/4),anchor_event_id=3,
+                    anchor_measured_at=anchor['captured_at'],anchor_source_sha256=anchor['source_sha256']))
+
+    def test_delayed_register_matches_earliest_credited_exposure_after_gap(self):
+        with self.fixture.db as db:
+            db.execute('INSERT INTO capture_failure_boundaries VALUES(2)')
+        first = self.crop(self.base,4,.25,3)
+        prior = self.crop(self.crop(first,5,.40,3),7,.20,6)
+        now = datetime.fromisoformat(prior['at'])
+        paired = gas.pair_late_register(prior,self.late_track(4),'active',self.fixture.doc,now,90)
+        self.assertEqual(paired['total'],prior['total'])
+        self.assertEqual(paired['paired_register']['total'],first['total'])
+        self.assertIs(gas.pair_late_register(paired,self.late_track(5),'active',self.fixture.doc,now,90),paired)
+        closing = self.late_track(9)
+        def resume():
+            return gas.advance(json.loads(json.dumps(paired)),closing,True,
+                    datetime.fromisoformat(closing['display']['measured_at']),90,.47,
+                    store=self.fixture.store,document=self.fixture.doc)
+        result = resume()
+        self.assertEqual(result['status'],'tracking')
+        self.assertEqual(Decimal(result['total']),Decimal(first['total'])+Decimal('1.25'))
+        self.assertNotIn('recent_credits',result)
+        self.assertNotIn('recent_credits',gas.payload(paired))
+        with self.fixture.db as db:
+            db.execute('INSERT INTO capture_failure_boundaries VALUES(6)')
+        self.assertIsNone(gas.payload(resume())['value_ft3'])
+
+    def test_late_pair_needs_exact_fresh_source_and_segment(self):
+        prior = self.crop(self.crop(self.base,4,.25,3),5,.40,3)
+        track = self.late_track(4)
+        now = datetime.fromisoformat(prior['at'])
+        def match(point=prior, motion=track, segment='active', age=90):
+            return gas.pair_late_register(point,motion,segment,self.fixture.doc,now,age)
+        self.assertIs(match(segment='other'),prior)
+        self.assertIs(match(age=9),prior)
+        self.assertIs(match(motion=dict(track,needs_confirmation=True)),prior)
+        self.assertIs(match(motion=dict(track,recover_through_event=4)),prior)
+        self.assertIs(match(motion=self.late_track(3)),prior)
+        for field in ('at','sha','event'):
+            altered = dict(prior,recent_credits=[dict(prior['recent_credits'][0],**{field:'wrong'})])
+            self.assertIs(match(point=altered),altered)
+        self.assertNotIn('recent_credits',self.crop(prior,6,.5,3,segment='other'))
+        with patch.object(gas,'CREDIT_HISTORY',1):
+            limited=self.crop(prior,6,.5,3)
+            self.assertEqual([c['event'] for c in limited['recent_credits']],[5])
+            self.assertIs(match(point=limited),limited)
+
     def test_mqtt_restart_and_simultaneous_crop_do_not_replace_reconciled_value(self):
         crop = self.crop(self.base)
         src = self.samples[7][0]
@@ -137,3 +289,42 @@ class CounterContinuityTests(unittest.TestCase):
                     publisher.repair_checked = publisher.position_checked = True
                     publisher.publish(out,None,snap)
             self.assertEqual([Decimal(v['value_ft3']) for v in emitted],[Decimal('87.6')]*2)
+
+
+    def test_flat_register_brackets_a_post_gap_crop_without_claiming_gap_gas(self):
+        for event in range(4,8):
+            self.samples[event] = (self.samples[event][0],(Decimal(0),Decimal('.1')))
+        crop = self.crop(self.base,5,.5,3)
+        with self.fixture.db as db:
+            db.execute('INSERT INTO capture_failure_boundaries VALUES(2)')
+        early = self.samples[4][0]
+        anchor = self.samples[3][0]
+        display = dict(method=gas.METHOD,status='estimated',value_ft3='100',event_id=4,
+                       source_sha256=early['source_sha256'],measured_at=early['captured_at'],
+                       anchor_event_id=3,anchor_source_sha256=anchor['source_sha256'],
+                       anchor_measured_at=anchor['captured_at'])
+        old = dict(display=display,source=early)
+        current = self.samples[7][0]
+        later = dict(display,event_id=7,source_sha256=current['source_sha256'],measured_at=current['captured_at'])
+        baseline = gas.from_measurement(crop,later,datetime.fromisoformat(current['captured_at']),
+                                        90,.47,store=self.fixture.store,document=self.fixture.doc)
+        self.assertIsNone(gas.payload(baseline)['value_ft3'])
+
+        def join(point=crop, previous=old, value=baseline, segment='active'):
+            return gas.flat_handoff(point,value,previous,segment,self.fixture.store,self.fixture.doc)
+
+        confirmed = join()
+        self.assertEqual(gas.payload(confirmed)['value_ft3'],crop['total'])
+        self.assertEqual(confirmed['event'],7)
+        self.assertEqual(confirmed['since'],crop['since'])
+        self.assertEqual(confirmed['identity'][0],3)
+        for options in (dict(point=dict(crop,sha='wrong')),dict(segment='old'),
+                        dict(previous=dict(old,needs_confirmation=True)),dict(previous=None),
+                        dict(previous=dict(old,display=dict(display,anchor_event_id=1))),
+                        dict(value=dict(baseline,level='100.001'))):
+            self.assertIs(join(**options),options.get('value',baseline))
+        with patch.dict(self.samples[6][0],clock_id='different'):
+            self.assertIs(join(),baseline)
+        with self.fixture.db as db:
+            db.execute('INSERT INTO capture_failure_boundaries VALUES(6)')
+        self.assertIs(join(),baseline)
