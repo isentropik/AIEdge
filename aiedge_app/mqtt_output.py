@@ -276,13 +276,18 @@ class MqttOutput:
             if self.overview_format and delivered and delivered[0] == self.config['unique_id']:
                 self.overview_absolute = self.overview_format, delivered[1]
         if obs is None and self.daily:
-            from mqtt_consumption import pending_segment_range
-            obs=pending_segment_range(snapshot,getattr(self.daily,'store',None),max(90,self.interval*3))
+            from mqtt_consumption import publication_range
+            obs=publication_range(snapshot,getattr(self.daily,'store',None),max(90,self.interval*3),getattr(self,'snapshot',None))
         prior=self.last_acknowledged_estimate
         if obs and prior and prior['segment_id']==obs['segment_id'] and prior['format_id']==obs['format_id'] and prior['event_id']<=obs['event_id']:
             obs['last_acknowledged_estimate']=prior
         key=(obs['segment_id'],obs['event_id'],obs['source_sha256'],'pending_event_id' in obs) if obs else 'offline'
         if key!=self.range_key:
+            if obs and self.daily and (snapshot.get('format') or {}).get('unit') == 'ft3':
+                from segment_evidence import confirmed_range
+                full = confirmed_range(getattr(self.daily,'store',None),obs,snapshot['format'],max(90,self.interval*3))
+                if full:
+                    obs = dict(obs, full_range=full)
             self._publish(topic,json.dumps(obs or {},allow_nan=False))
             self.range_key=key
     def _publish_snapshot(self,snapshot):

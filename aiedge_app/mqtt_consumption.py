@@ -109,7 +109,36 @@ def fresh_range(snapshot,max_age,clock=None):
     return obs
 
 
-def pending_segment_range(snapshot, store, max_age, clock=None):
+def publication_range(snapshot, store, max_age, read_snapshot, clock=None):
+    """Recheck only if the pending record was superseded before range publication."""
+    changed = []
+    found = pending_segment_range(snapshot, store, max_age, clock, changed=changed)
+    if found is not None or not changed or not callable(read_snapshot):
+        return found
+    # No read transaction is held here. The new snapshot rechecks admission
+    # and has its own photo identity. Never retry the meter or Energy write.
+    current = read_snapshot()
+    old_head = snapshot['_timing_event_id']
+    head = current.get('_timing_event_id')
+    if (type(head) is not int or not old_head <= head <= old_head + 1
+            or current.get('_publication_segment_id') != snapshot['_publication_segment_id']
+            or current.get('format') != snapshot['format']
+            or (head == old_head and current.get('latest') != snapshot['latest'])):
+        return None
+    previous = snapshot.get('consumption') or snapshot.get('_pending_range')
+    result = current.get('consumption') or current.get('_pending_range')
+    if not result or result.get('observation_context') != previous.get('observation_context'):
+        return None
+    bounds = fresh_range(current, max_age, clock)
+    if bounds is None:
+        return pending_segment_range(current, store, max_age, clock)
+    # The absolute register publisher already ran on the first snapshot.
+    bounds.pop('register_ft3', None)
+    bounds.pop('register_resolution_ft3', None)
+    return bounds
+
+
+def pending_segment_range(snapshot, store, max_age, clock=None, *, changed=None):
     """Find the latest accounted bounds while a newer exposure awaits recognition."""
     import json, sqlite3
     from tracked_gas import uninterrupted
@@ -147,12 +176,6 @@ def pending_segment_range(snapshot, store, max_age, clock=None):
                 'ORDER BY r.event_id DESC LIMIT 1', (segment, head-64, head)).fetchone()
             if not row or not row[6]:
                 return None
-            # The result may have changed since status() ran. Never search
-            # past a rejection or attach a pending status to a newer record.
-            if ((reason == 'consumption_waiting_for_recognition' and row[0] >= waiting)
-                    or (reason == 'consumption_waiting_for_latest_capture' and row[0] != waiting)
-                    or row[0] >= head):
-                return None
             source = dict(zip(('event_id','camera','clock_id','monotonic_us','captured_at','source_sha256'), row))
             source['format_id'] = revision
             current = db.execute('SELECT f.captured_at,f.sha256 FROM capture_events e '
@@ -176,7 +199,19 @@ def pending_segment_range(snapshot, store, max_age, clock=None):
             previous = dict(snapshot, consumption=result, _timing_event_id=row[0],
                             latest=dict(captured_at=row[4],sha256=row[5]))
             bounds = fresh_range(previous, max_age, clock)
-            if bounds is None or not uninterrupted(db, source, head, segment):
+            if bounds is None:
+                return None
+            newest = db.execute('SELECT MAX(event_id) FROM capture_events').fetchone()[0]
+            if newest not in (head, head + 1) or not uninterrupted(db, source, newest, segment):
+                return None
+            # A newer capture or completed observation can invalidate the
+            # caller's pending identity even though the ledger is continuous.
+            if (newest > head or row[0] >= head or row[0] > waiting
+                    or (reason == 'consumption_waiting_for_recognition' and row[0] == waiting)):
+                if changed is not None:
+                    changed.append(True)
+                return None
+            if reason == 'consumption_waiting_for_latest_capture' and row[0] != waiting:
                 return None
             bounds.pop('register_ft3', None)
             bounds.pop('register_resolution_ft3', None)
