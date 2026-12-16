@@ -293,6 +293,69 @@ def awaiting_accounting(snapshot, track, originals):
         return False
 
 
+def waiting_after_clock_step(snapshot, track, originals):
+    """Permit display of an earlier total only. This is never a path for adding gas."""
+    head = snapshot.get('_pending_energy_head')
+    pending = snapshot.get('consumption') or snapshot.get('_pending_range') or {}
+    segment = snapshot.get('_publication_segment_id')
+    if (not originals or type(head) is not int or head != snapshot.get('_timing_event_id')
+            or not segment or track.get('needs_confirmation') or track.get('recover_through_event')
+            or pending.get('state') != 'pending' or pending.get('segment_id') != segment
+            or pending.get('reason') not in ('consumption_waiting_for_recognition',
+                                             'consumption_waiting_for_latest_capture')):
+        return False
+    try:
+        source = track['source']
+        start = source['event_id']
+        waiting = pending['event_id']
+        if (not matches_measurement(track['display'], source) or not 0 < head-start <= 64
+                or type(waiting) is not int or not start <= waiting <= head
+                or source['context_id'] != originals.recognition.observation_context
+                or pending.get('observation_context') != source['context_id']
+                or source['format_id'] != validate(snapshot['format'])[1]
+                or pending.get('format_id') != source['format_id']):
+            return False
+        reason = 'capture_clock_utc_discontinuity'
+        with originals.store.connect() as db:
+            db.execute('BEGIN')
+            if db.execute('SELECT MAX(event_id) FROM capture_events').fetchone()[0] != head:
+                return False
+            if db.execute('SELECT 1 FROM capture_failure_boundaries WHERE after_event_id BETWEEN ? AND ? LIMIT 1',
+                          (start,head)).fetchone():
+                return False
+            active = db.execute('SELECT first_event FROM consumption_active JOIN consumption_segments USING(segment_id) '
+                                'WHERE segment_id=? AND format_id=?',(segment,source['format_id'])).fetchone()
+            if not active or active[0] > start+1:
+                return False
+            links = db.execute('SELECT first_event FROM consumption_segment_links '
+                               'WHERE first_event>? AND first_event<=?',(start,head)).fetchall()
+            if active[0] == start+1:
+                if links != [(start+1,)] or not db.execute(
+                        'SELECT 1 FROM consumption_segment_links WHERE segment_id=? AND first_event=? '
+                        'AND unresolved_gap_reason=?',(segment,start+1,reason)).fetchone():
+                    return False
+            elif links:
+                return False
+            rows = db.execute('SELECT e.event_id,e.camera,k.clock_id,k.monotonic_us,f.captured_at,f.sha256 '
+                              'FROM capture_events e JOIN frames f USING(camera,frame_id) '
+                              'JOIN capture_clocks k USING(camera,frame_id) WHERE e.event_id BETWEEN ? AND ? '
+                              'ORDER BY e.event_id',(start,head)).fetchall()
+        keys = ('event_id','camera','clock_id','monotonic_us','captured_at','source_sha256')
+        latest = snapshot.get('latest') or {}
+        if (len(rows) != head-start+1 or rows[0] != tuple(source[k] for k in keys)
+                or rows[-1][4:] != (latest.get('captured_at'),latest.get('sha256'))
+                or rows[waiting-start][5] != pending['source_sha256']):
+            return False
+        clocks = [dict(zip(keys,row)) for row in rows]
+        # Only one forward UTC adjustment immediately after the last estimate.
+        # All newer pairs must be continuous. Keep the original clock rejection.
+        return (interval(clocks[0],clocks[1])['reason'] == reason
+                and datetime.fromisoformat(rows[1][4]) > datetime.fromisoformat(rows[0][4])
+                and all(interval(a,b)['state']=='continuous' for a,b in zip(clocks[1:],clocks[2:])))
+    except (sqlite3.Error, OSError, TypeError, ValueError, IndexError, KeyError, OverflowError):
+        return False
+
+
 def at_relative_origin(snapshot, energy, originals):
     """A verified ambiguous crossing starts a new interval but adds no consumption."""
     origin = snapshot.get('_observed_energy_origin')

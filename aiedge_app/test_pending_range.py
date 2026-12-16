@@ -83,3 +83,54 @@ class PendingRangeTests(unittest.TestCase):
         with self.store.connect() as db:
             db.execute("DELETE FROM capture_clocks WHERE frame_id='2'")
         self.assertIsNone(pending_segment_range(self.snapshot,self.store,90))
+
+    def waiting_snapshot(self, change=None, blocked=False, race=False):
+        from service import publication_state
+        from unittest.mock import Mock
+        status = dict(self.snapshot['consumption'], event_id=2, source_sha256='2'*64)
+        status.update(change or {})
+        frame = self.store.publication_frame()
+        source = SimpleNamespace(publication_frame=Mock(side_effect=[frame,(4,None) if race else frame]),
+                                 publication_blocked=lambda event:blocked)
+        fmt = SimpleNamespace(evaluate=lambda raw:dict(state='pending',value=None),
+                              status=lambda:dict(format=self.snapshot['format'],revision=status['format_id']))
+        return publication_state(source,SimpleNamespace(latest=lambda:None),fmt,
+                                 SimpleNamespace(status=lambda:status))
+
+    def test_waiting_behind_newest_keeps_only_old_verified_range(self):
+        snap = self.waiting_snapshot()
+        self.assertIsNone(snap['consumption'])
+        self.assertIsNone(snap['reading']['value'])
+        result = pending_segment_range(snap,self.store,90)
+        self.assertEqual(result['event_id'],1)
+        self.assertEqual(result['pending_event_id'],2)
+        self.assertEqual(result['captured_at'],self.record['through_captured_at'])
+        self.assertNotIn('register_ft3',result)
+        self.assertIsNone(result['unresolved_gap']['delta'])
+        self.assertIsNone(pending_segment_range(snap,self.store,90,self.origin+timedelta(seconds=91)))
+
+    def test_waiting_for_latest_requires_exact_completed_event(self):
+        change = dict(reason='consumption_waiting_for_latest_capture')
+        self.assertIsNone(pending_segment_range(self.waiting_snapshot(change),self.store,90))
+        change.update(event_id=1,source_sha256='1'*64)
+        self.assertEqual(pending_segment_range(self.waiting_snapshot(change),self.store,90)['event_id'],1)
+
+    def test_private_identity_is_not_a_current_observation(self):
+        for change in (dict(source_sha256='3'*64),dict(reason='capture_failure'),
+                       dict(observation_context='other'),dict(event_id=True),dict(state='rejected')):
+            self.assertIsNone(pending_segment_range(self.waiting_snapshot(change),self.store,90))
+        for snap in (self.waiting_snapshot(blocked=True),self.waiting_snapshot(race=True)):
+            self.assertNotIn('_pending_range',snap)
+            self.assertIsNone(pending_segment_range(snap,self.store,90))
+        snap = self.waiting_snapshot()
+        self.assertIsNone(pending_segment_range(dict(snap,latest=dict(snap['latest'],sha256='2'*64)),self.store,90))
+
+    def test_waiting_does_not_cross_failure_or_subsequent_decision(self):
+        snap = self.waiting_snapshot()
+        with self.store.connect() as db:
+            db.execute("INSERT INTO capture_failure_boundaries VALUES(1,2,'camera_timeout','unknown')")
+        self.assertIsNone(pending_segment_range(snap,self.store,90))
+        with self.store.connect() as db:
+            db.execute('DELETE FROM capture_failure_boundaries')
+            db.execute('INSERT INTO consumption_records VALUES(?,?,?)',(self.segment,3,json.dumps(dict(state='rejected'))))
+        self.assertIsNone(pending_segment_range(snap,self.store,90))

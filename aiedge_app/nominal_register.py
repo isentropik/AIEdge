@@ -283,11 +283,16 @@ class AbsolutePublisher:
                 and energy['level'] == str(display['value_ft3'])
                 and 0 <= (now-datetime.fromisoformat(energy['at'])).total_seconds() <= max_age):
             counter = tracked_gas.payload(energy)
-            if current or (counter['value_ft3'] is not None and self.displayed
-                           and self.displayed[0] == key and self.displayed[1].get('tracked_gas') == counter
-                           and (tracked_gas.at_relative_origin(snapshot, energy, self.originals)
-                                or tracked_gas.awaiting_accounting(snapshot, motion, self.originals))):
+            held = dict(counter,status='held_at_last_reading',reason='capture_clock_utc_discontinuity')
+            prior_counter = self.displayed[1].get('tracked_gas') if self.displayed and self.displayed[0] == key else None
+            known = counter['value_ft3'] is not None and prior_counter in (counter,held)
+            if current or (known and (tracked_gas.at_relative_origin(snapshot, energy, self.originals)
+                                      or tracked_gas.awaiting_accounting(snapshot, motion, self.originals))):
                 display = dict(display, tracked_gas=counter)
+            elif known and tracked_gas.waiting_after_clock_step(snapshot, motion, self.originals):
+                # Pure display hold. Do not change the stored counter, its event,
+                # freshness, status in the checkpoint, or the first post-gap delta.
+                display = dict(display, tracked_gas=held)
         if self.displayed != (key, display):
             output._publish(output.base+'/absolute_nominal', json.dumps(display,allow_nan=False), True)
             self.displayed = key, display

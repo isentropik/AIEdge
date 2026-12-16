@@ -115,14 +115,21 @@ def pending_segment_range(snapshot, store, max_age, clock=None):
     from tracked_gas import uninterrupted
     head = snapshot.get('_pending_energy_head')
     segment = snapshot.get('_publication_segment_id')
-    pending = snapshot.get('consumption') or {}
+    pending = snapshot.get('consumption')
+    if pending is None:
+        pending = snapshot.get('_pending_range')
+    if not isinstance(pending, dict):
+        return None
+    waiting = pending.get('event_id')
+    reason = pending.get('reason')
     frame = snapshot.get('latest') or {}
     doc = snapshot.get('format') or {}
     if (store is None or type(head) is not int or head != snapshot.get('_timing_event_id')
             or not segment or doc.get('unit') != 'ft3' or pending.get('state') != 'pending'
-            or pending.get('reason') != 'consumption_waiting_for_recognition'
-            or pending.get('event_id') != head or pending.get('segment_id') != segment
-            or not frame.get('sha256') or frame['sha256'] != pending.get('source_sha256')):
+            or type(waiting) is not int or not 0 < waiting <= head
+            or reason not in ('consumption_waiting_for_recognition', 'consumption_waiting_for_latest_capture')
+            or pending.get('segment_id') != segment or not frame.get('sha256')
+            or not pending.get('source_sha256')):
         return None
     try:
         revision = validate(doc)[1]
@@ -136,9 +143,15 @@ def pending_segment_range(snapshot, store, max_age, clock=None):
                 'FROM consumption_records r JOIN capture_events e ON e.event_id=r.event_id '
                 'JOIN frames f ON f.camera=e.camera AND f.frame_id=e.frame_id '
                 'JOIN capture_clocks k ON k.camera=e.camera AND k.frame_id=e.frame_id '
-                'WHERE r.segment_id=? AND r.event_id>=? AND r.event_id<? '
+                'WHERE r.segment_id=? AND r.event_id>=? AND r.event_id<=? '
                 'ORDER BY r.event_id DESC LIMIT 1', (segment, head-64, head)).fetchone()
             if not row or not row[6]:
+                return None
+            # The result may have changed since status() ran. Never search
+            # past a rejection or attach a pending status to a newer record.
+            if ((reason == 'consumption_waiting_for_recognition' and row[0] >= waiting)
+                    or (reason == 'consumption_waiting_for_latest_capture' and row[0] != waiting)
+                    or row[0] >= head):
                 return None
             source = dict(zip(('event_id','camera','clock_id','monotonic_us','captured_at','source_sha256'), row))
             source['format_id'] = revision
@@ -146,6 +159,15 @@ def pending_segment_range(snapshot, store, max_age, clock=None):
                                  'JOIN frames f USING(camera,frame_id) WHERE e.event_id=?',(head,)).fetchone()
             if current != (frame.get('captured_at'), frame['sha256']):
                 return None
+            if waiting == head:
+                if frame['sha256'] != pending['source_sha256']:
+                    return None
+            else:
+                identity = db.execute('SELECT f.sha256 FROM capture_events e '
+                                      'JOIN frames f USING(camera,frame_id) WHERE e.event_id=?',
+                                      (waiting,)).fetchone()
+                if identity != (pending['source_sha256'],):
+                    return None
             result = json.loads(row[6])
             if not isinstance(result,dict) or result.get('observation_context') != pending.get('observation_context'):
                 return None
@@ -158,7 +180,7 @@ def pending_segment_range(snapshot, store, max_age, clock=None):
                 return None
             bounds.pop('register_ft3', None)
             bounds.pop('register_resolution_ft3', None)
-            bounds['pending_event_id'] = head
+            bounds['pending_event_id'] = waiting
             return bounds
     except (sqlite3.Error, OSError, TypeError, ValueError, KeyError, OverflowError):
         return None
